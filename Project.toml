@@ -1,0 +1,14 @@
+name = "HyperDet_DP"
+uuid = "6fe3fe2d-8840-4353-929d-003c07c88e85"
+version = "0.1.0"
+authors = ["xiaodong-hu <hxd.phys@gmail.com>"]
+
+[deps]
+BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+MLStyle = "d8e11817-5142-5d16-987a-aa16d5891078"
+
+[compat]
+BenchmarkTools = "1.6.3"
+LinearAlgebra = "1.12.0"
+MLStyle = "0.4.17"
