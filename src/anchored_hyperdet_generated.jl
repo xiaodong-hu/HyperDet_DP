@@ -102,63 +102,126 @@ function _build_mask_to_index_table(n::Int, masks::Vector{UInt})::Vector{Int}
 end
 
 
-mutable struct DP_Data
-    dim::Int
-    order::Int
-    level::Int
+struct DP_Data
+    dim::Int # tensor ndims
+    order::Int # tensor size for each dimension (assume cubic)
+    level::Int # current level k
     subset_mask_list::Vector{UInt}
     mask_to_index_table::Vector{Int} # the dense vector table `mask -> index of subset_mask_list`. Here we choose to use vector rather than dictionary because indexing is always faster than dictionary lookup (due to hashing overhead), in particular for deep hot loops when evaluating hyperdeterminants!
     complement_subset_list::Vector{Vector{Int}} # pre-compute the complement subsets for each k-subset
-    insertion_next_index_list::Vector{Vector{Int}} # pre-compute the insertion indices for level k -> k+1
-    function DP_Data(; dim::Int, order::Int, level::Int)
-        subset_mask_list = _build_subset_mask_list(order=order, level=level)
-        # mask_to_index_map = _build_mask_to_index_map(subset_mask_list=subset_mask_list)
-        mask_to_index_table = _build_mask_to_index_table(order, subset_mask_list)        # NEW
-        comps = Vector{Vector{Int}}(undef, length(subset_mask_list))
-        @inbounds for (i, mask) in enumerate(subset_mask_list)
-            comps[i] = _build_complement_subset(order=order, subset_mask=mask)
-        end
-        return new(dim, order, level, subset_mask_list,
-            mask_to_index_table, comps, Vector{Vector{Int}}())
-    end
+    insertion_next_index_list::Vector{Vector{Int}}  # pre-compute the insertion indices for level `k -> k+1`
 end
 
-# After you build the whole dp_data_list (k=0..n), call:
-function _attach_insertion_maps!(dp_list::Vector{DP_Data})
-    n = dp_list[end].order
-    @inbounds for k in 0:n-1
-        dp_data = dp_list[k+1]
-        dp_data_next = dp_list[k+2]
-        ins = Vector{Vector{Int32}}(undef, length(dp_data.subset_mask_list))
-        for (I, mask) in enumerate(dp_data.subset_mask_list)
-            comp = dp_data.complement_subset_list[I]
-            v = Vector{Int32}(undef, length(comp))
-            @inbounds for (pos, j) in enumerate(comp)
-                new_mask = mask | _to_bits(j) # new mask after inserting `j` into the k-subset `[k]`
-                v[pos] = dp_data_next.mask_to_index_table[Int(new_mask)+1]
+
+"build subset_mask_list, mask_to_index_table and complements for one level"
+function _build_dp_level(dim::Int, order::Int, level::Int)
+    subset_mask_list = _build_subset_mask_list(order=order, level=level)
+    mask_to_index_table = _build_mask_to_index_table(order, subset_mask_list)
+
+    comps = Vector{Vector{Int}}(undef, length(subset_mask_list))
+    @inbounds for (i, mask) in enumerate(subset_mask_list)
+        comps[i] = _build_complement_subset(order=order, subset_mask=mask)
+    end
+
+    return subset_mask_list, mask_to_index_table, comps
+end
+
+
+"""
+Build the Full List of DP_Data for ALL k = 0,1,...,n
+---
+Note: level 0 represents the initial state A₀[∅,∅,...,∅] = 1.
+"""
+function _build_DP_data_list(; dim::Int, order::Int)
+    dp_data_list = Vector{DP_Data}(undef, order + 1)  # levels 0..n
+
+    # --- build top level k = n first (no insertion map needed upstream) ---
+    level = order
+    subset_mask_list, mask_to_index_table, comps =
+        _build_dp_level(dim, order, level)
+
+    # at the final level, insertion maps are never used; fill with empty vectors
+    empty_ins = [Int[] for _ in subset_mask_list]
+
+    dp_data_list[level+1] = DP_Data(
+        dim, order, level,
+        subset_mask_list,
+        mask_to_index_table,
+        comps,
+        empty_ins,
+    )
+
+    # --- build levels k = n-1, n-2, ..., 0, using level k+1’s index table ---
+    @inbounds for level in (order-1):-1:0
+        subset_mask_list, mask_to_index_table, comps =
+            _build_dp_level(dim, order, level)
+
+        next_dp = dp_data_list[level+2]  # level k+1
+
+        ins = Vector{Vector{Int}}(undef, length(subset_mask_list))
+        @inbounds for (I, mask) in enumerate(subset_mask_list)
+            comp = comps[I]
+            v = Vector{Int}(undef, length(comp))
+            for (pos, j) in enumerate(comp)
+                new_mask = mask | _to_bits(j)
+                v[pos] = next_dp.mask_to_index_table[Int(new_mask)+1]
             end
             ins[I] = v
         end
-        dp_data.insertion_next_index_list = ins
-    end
-end
 
-
-"""
-Build the Full List of DP_Data for ALL k=0,1,...,n
----
-Note: it should start from level zero to represent the initial state, when the DP function `A_0[[0]_2,[0]_3,...,[0]_m] ≡ A_0[∅,∅,...,∅] = 1`.
-- Named Args:
-    - `dim::Int`: the tensor dimension `m`
-    - `order::Int`: the tensor order (the size of the full set `[n]`)
-"""
-function _build_DP_data_list(; dim::Int, order::Int)
-    dp_data_list = Vector{DP_Data}(undef, order + 1) # levels 0..n
-    @inbounds for level in 0:order
-        dp_data_list[level+1] = DP_Data(; dim=dim, order=order, level=level)
+        dp_data_list[level+1] = DP_Data(
+            dim, order, level,
+            subset_mask_list,
+            mask_to_index_table,
+            comps,
+            ins,
+        )
     end
+
     return dp_data_list
 end
+
+
+
+
+
+# # After you build the whole dp_data_list (k=0..n), call:
+# function _attach_insertion_maps!(dp_list::Vector{DP_Data})
+#     n = dp_list[end].order
+#     @inbounds for k in 0:n-1
+#         dp_data = dp_list[k+1]
+#         dp_data_next = dp_list[k+2]
+#         ins = Vector{Vector{Int}}(undef, length(dp_data.subset_mask_list))  # <-- Int, not Int32
+#         for (I, mask) in enumerate(dp_data.subset_mask_list)
+#             comp = dp_data.complement_subset_list[I]
+#             v = Vector{Int}(undef, length(comp))
+#             @inbounds for (pos, j) in enumerate(comp)
+#                 new_mask = mask | _to_bits(j)
+#                 v[pos] = dp_data_next.mask_to_index_table[Int(new_mask)+1]
+#             end
+#             ins[I] = v
+#         end
+#         dp_data.insertion_next_index_list = ins
+#     end
+# end
+
+
+
+# """
+# Build the Full List of DP_Data for ALL k=0,1,...,n
+# ---
+# Note: it should start from level zero to represent the initial state, when the DP function `A_0[[0]_2,[0]_3,...,[0]_m] ≡ A_0[∅,∅,...,∅] = 1`.
+# - Named Args:
+#     - `dim::Int`: the tensor dimension `m`
+#     - `order::Int`: the tensor order (the size of the full set `[n]`)
+# """
+# function _build_DP_data_list(; dim::Int, order::Int)
+#     dp_data_list = Vector{DP_Data}(undef, order + 1) # levels 0..n
+#     @inbounds for level in 0:order
+#         dp_data_list[level+1] = DP_Data(; dim=dim, order=order, level=level)
+#     end
+#     return dp_data_list
+# end
 
 
 
@@ -187,15 +250,29 @@ function HyperDet(fusion_tensor::Array{T,N}; anchor_dim::Int=1) where {T,N}
     order = size(fusion_tensor, 1)
     @assert all(size(fusion_tensor, d) == order for d in 1:N) "Currently only support cubic tensors."
 
-
-    # prepare DP data
     dp_data_list = _build_DP_data_list(dim=dim, order=order)
-    _attach_insertion_maps!(dp_data_list) # attach insertion maps for all levels k=0..n-1
 
     hyperdet_value = zero(T)
-
     return HyperDet(dim, order, anchor_dim, fusion_tensor, dp_data_list, hyperdet_value)
 end
+
+
+# function HyperDet(fusion_tensor::Array{T,N}; anchor_dim::Int=1) where {T,N}
+#     @assert 1 <= anchor_dim <= N "`anchor_dim` must be between 1 and $N."
+
+#     dim = N
+#     order = size(fusion_tensor, 1)
+#     @assert all(size(fusion_tensor, d) == order for d in 1:N) "Currently only support cubic tensors."
+
+
+#     # prepare DP data
+#     dp_data_list = _build_DP_data_list(dim=dim, order=order)
+#     _attach_insertion_maps!(dp_data_list) # attach insertion maps for all levels k=0..n-1
+
+#     hyperdet_value = zero(T)
+
+#     return HyperDet(dim, order, anchor_dim, fusion_tensor, dp_data_list, hyperdet_value)
+# end
 
 
 "bring anchor_dim to axis 1 as a zero-copy view"
@@ -217,51 +294,53 @@ end
 
 
 
-"Generated, fully-unrolled DP step dispathed for dimension `M`"
-@generated function _dp_step_generated!(
-    A_next::Array{T,M},
-    A::Array{T,M},
-    dp_data::DP_Data,
-    Tp_slice::AbstractArray{T,M},
-) where {T,M}
-    # Symbols for each free dimension α = 2,...,N = M+1
-    Is = [Symbol(:I_, d + 1) for d in 1:M] # I_2, ..., I_{M+1}
-    comp_syms = [Symbol(:comp_, d + 1) for d in 1:M] # comp_2, ..., comp_{M+1}
-    ins_syms = [Symbol(:ins_idx_, d + 1) for d in 1:M] # ins_idx_2, ...
-    pos_syms = [Symbol(:pos_, d + 1) for d in 1:M] # pos_2, ..., pos_{M+1}
-    j_syms = [Symbol(:j_, d + 1) for d in 1:M] # j_2, ..., j_{M+1}
-    newidx_syms = [Symbol(:new_idx_, d + 1) for d in 1:M] # new_idx_2, ...
+
+
+
+# # Generic DP for all N ≥ 3 using the anchored dimension, with ping-pong buffers
+# function _compute_hyperdet_generic(hd::HyperDet{T,N}, Tp) where {T,N}
+#     # [TODO!]
+# end
+
+@generated function _compute_hyperdet_generic(hd::HyperDet{T,N}, Tp::AbstractArray{T,N}) where {T,N}
+    M = N - 1  # number of free dimensions
+
+    # --- build symbols per free dimension α = 2,...,N = M+1 ---
+    Is = [Symbol(:I_, d + 1) for d in 1:M]  # I_2, ..., I_{M+1}
+    comp_syms = [Symbol(:comp_, d + 1) for d in 1:M]
+    ins_syms = [Symbol(:ins_idx_, d + 1) for d in 1:M]
+    pos_syms = [Symbol(:pos_, d + 1) for d in 1:M]
+    j_syms = [Symbol(:j_, d + 1) for d in 1:M]
+    newidx_syms = [Symbol(:new_idx_, d + 1) for d in 1:M]
 
     # prev = A[I_2, I_3, ..., I_{M+1}]
     a_ref = Expr(:ref, :A, Is...)
     get_prev = :(prev = @inbounds $a_ref)
-    cond_continue = :(iszero(prev) && continue)
 
-    # parity = (pos_2 + pos_3 + ... + pos_{M+1} - M) & 1
+    # parity = (pos_2 + ... + pos_{M+1} - M) & 1
     sum_expr = pos_syms[1]
     for d in 2:M
         sum_expr = :($sum_expr + $(pos_syms[d]))
     end
     parity_expr = :(parity = ($sum_expr - $M) & 1)
 
-    # val = Tp_slice[j_2, j_3, ..., j_{M+1}] * prev
-    tp_ref = Expr(:ref, :Tp_slice, j_syms...)
+    # val = Tp[k1, j_2, j_3, ..., j_{M+1}] * prev
+    tp_ref = Expr(:ref, :Tp, :k1, j_syms...)
     val_expr = :(val = @inbounds $tp_ref * prev)
 
     # A_next[new_idx_2, new_idx_3, ..., new_idx_{M+1}] ±= val
-    anext_ref = Expr(:ref, :A_next, newidx_syms...)
+    a_next_ref = Expr(:ref, :A_next, newidx_syms...)
     update_block = quote
         $parity_expr
         $val_expr
         if parity == 0
-            @inbounds $anext_ref += val
+            @inbounds $a_next_ref += val
         else
-            @inbounds $anext_ref -= val
+            @inbounds $a_next_ref -= val
         end
     end
 
-    # Now wrap `update_block` inside the M complement loops:
-    # for pos_{M+1} in 1:length(comp_{M+1}) ...
+    # Wrap `update_block` inside the M complement loops over pos_α
     inner = update_block
     for d in M:-1:1
         pos = pos_syms[d]
@@ -279,16 +358,16 @@ end
         end
         inner = loop
     end
+    comp_loops = inner
 
-    # Core of a single state (I_2,...,I_{M+1})
+    # Core for a fixed (I_2,...,I_{M+1})
     core = quote
         $get_prev
-        $cond_continue
-        $inner
+        iszero(prev) && continue
+        $comp_loops
     end
 
-    # Finally wrap everything in the M outer loops over subset indices:
-    # for (I_{M+1}, _) in enumerate(dp_data.subset_mask_list)
+    # Wrap in the M outer loops over subset indices I_α
     body = core
     for d in M:-1:1
         I = Is[d]
@@ -296,55 +375,58 @@ end
         insv = ins_syms[d]
 
         loop = quote
-            for ($I, _) in enumerate(dp_data.subset_mask_list)
-                $comp = dp_data.complement_subset_list[$I]
-                $insv = dp_data.insertion_next_index_list[$I]
+            @inbounds for $I in eachindex(dp_masks)
+                $comp = complement_subset_list[$I]
+                $insv = insertion_next_index_list[$I]
                 $body
             end
         end
         body = loop
     end
+    i_loops = body
+
+    # dims = (max_len, max_len, ..., max_len) as a tuple Expr, built at gen-time
+    dims_expr = Expr(:tuple, (:(max_len) for _ in 1:M)...)
 
     return quote
-        $body
-        return nothing
+        @assert N ≥ 3
+        n = hd.order
+
+        # 1) maximal number of subset labels over all levels
+        max_len = 0
+        @inbounds for dp in hd.dp_data_list
+            l = length(dp.subset_mask_list)
+            if l > max_len
+                max_len = l
+            end
+        end
+
+        # 2) ping–pong buffers A, A_next of shape (max_len, ..., max_len)
+        A = zeros(T, $dims_expr)
+        A_next = zeros(T, $dims_expr)
+        @inbounds A[1] = one(T)  # A[1,1,...,1] = 1 (state [∅,...,∅])
+
+        # 3) DP recursion over k = 0,...,n-1
+        @inbounds for k in 0:(n-1)
+            dp_data = hd.dp_data_list[k+1]   # level k
+            fill!(A_next, zero(T))
+
+            complement_subset_list = dp_data.complement_subset_list
+            insertion_next_index_list = dp_data.insertion_next_index_list
+            dp_masks = dp_data.subset_mask_list
+
+            k1 = k + 1  # anchored index along dim 1 in Tp
+
+            $i_loops
+
+            # swap ping–pong buffers
+            A, A_next = A_next, A
+        end
+
+        # at level n only the full subset survives at index (1,1,...,1)
+        return first(A)
     end
 end
-
-
-
-# Generic DP for all N ≥ 3 using the anchored dimension
-function _compute_hyperdet_generic(hd::HyperDet{T,N}) where {T,N}
-    @assert N ≥ 3
-    @assert hd.dim == N
-    n = hd.order
-    Tp = _anchor_first(hd.fusion_tensor, hd.anchor_dim)
-
-    M = N - 1 # number of free dims
-    # initial level k=0: A is 1×1×...×1 filled with ones(T)
-    A = ones(T, ntuple(_ -> 1, M))
-
-    @inbounds for k in 0:n-1
-        dp_data = hd.dp_data_list[k+1]   # level k
-        dp_data_next = hd.dp_data_list[k+2]   # level k+1
-
-        # allocate A_next with shape (#k+1-subsets)^M
-        n_next = length(dp_data_next.subset_mask_list)
-        A_next = zeros(T, ntuple(_ -> n_next, M))
-
-        # slice fusion tensor with first index fixed to k+1
-        # gives an M-dimensional array of size n×...×n
-        Tp_slice = @view Tp[k+1, ntuple(_ -> Colon(), M)...]
-
-        _dp_step_generated!(A_next, A, dp_data, Tp_slice) # dispath to generated function based on the input dimension
-
-        A = A_next
-    end
-
-    return first(A)
-end
-
-
 
 
 
@@ -361,107 +443,201 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
     hyperdet_value = MLStyle.@match N begin
         1 => Tp[1] # 1D case, just return the only entry
         2 => det(Tp) # 2D case, just return the determinant
-        # 3 => begin # 3D case
-        #     M = 2 # the number of free dimensions after anchoring one dimension
-        #     A = ones(T, ntuple(_ -> 1, M)) # at initial level k=0, A is a 1×1 scalar "1"
-        #     @inbounds for k in 0:n-1
-        #         dp_data = hd.dp_data_list[k+1] # level k
-        #         dp_data_next = hd.dp_data_list[k+2] # level k+1
+        3 => begin # 3D case
+            M = N - 1 # the number of free dimensions after anchoring one dimension
 
-        #         complement_subset_list = dp_data.complement_subset_list
-        #         insertion_next_index_list = dp_data.insertion_next_index_list
+            max_len = 0 # maximal number of subset labels over all levels
+            for dp in hd.dp_data_list
+                l = length(dp.subset_mask_list)
+                if l > max_len
+                    max_len = l
+                end
+            end
 
-        #         A_next = zeros(T, ntuple(_ -> length(dp_data_next.subset_mask_list), M))
-        #         Tp_first_dim_anchored = Tp[k+1, :, :] # view the slice by fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+            # ping–pong buffers
+            A = zeros(T, ntuple(_ -> max_len, M))
+            A_next = zeros(T, ntuple(_ -> max_len, M))
+            @inbounds A[1] = one(T) # # initial condition at level k = 0: only [∅,∅] nonzero; equivalent to `A[1,1] = 1`
 
-        #         # for better cache performance of reading `A[I_2, I_3]`, we need to loop over I_3 first, then I_2
-        #         for (I_3, mask_3) in enumerate(dp_data.subset_mask_list)
-        #             comp_3 = complement_subset_list[I_3]
-        #             ins_idx_3 = insertion_next_index_list[I_3]
-        #             for (I_2, mask_2) in enumerate(dp_data.subset_mask_list)
-        #                 comp_2 = complement_subset_list[I_2]
-        #                 comp_2_length = length(comp_2)
-        #                 ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+            for k in 0:n-1
+                dp_data = hd.dp_data_list[k+1] # level k
+                dp_data_next = hd.dp_data_list[k+2] # level k+1 
+                fill!(A_next, zero(T))
 
-        #                 prev = A[I_2, I_3]
-        #                 prev == 0 && continue # skip zero entries                            
+                complement_subset_list = dp_data.complement_subset_list
+                insertion_next_index_list = dp_data.insertion_next_index_list
+                dp_data_subset_mask_list = dp_data.subset_mask_list
 
-        #                 for (pos_3, j_3) in enumerate(comp_3) # macro `@simd` does not support enumerating. This is also slightly faster
-        #                     new_subset_idx_3 = ins_idx_3[pos_3]
-        #                     for pos_2 in 1:comp_2_length # slightly faster than `eachindex(comp_2)`
-        #                         j_2 = comp_2[pos_2]
-        #                         new_subset_idx_2 = ins_idx_2[pos_2] # use precomputed insertion map
+                Tp_first_dim_anchored = Tp[k+1, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+                # for better cache performance of reading `A[I_2, I_3]`, we need to loop over I_3 first, then I_2
+                for (I_3, _) in enumerate(dp_data_subset_mask_list)
+                    comp_3 = complement_subset_list[I_3]
+                    ins_idx_3 = insertion_next_index_list[I_3]
+                    for (I_2, _) in enumerate(dp_data_subset_mask_list)
+                        comp_2 = complement_subset_list[I_2]
+                        ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
 
-        #                         parity = (pos_2 + pos_3 - M) & 1 # bitwise AND is slightly faster than modulo 2
-        #                         val = Tp_first_dim_anchored[j_2, j_3] * prev
-        #                         if parity == 0
-        #                             A_next[new_subset_idx_2, new_subset_idx_3] += val
-        #                         else
-        #                             A_next[new_subset_idx_2, new_subset_idx_3] -= val
-        #                         end
-        #                     end
-        #                 end
-        #             end
-        #         end
-        #         A = A_next # move to next level
-        #     end
-        #     first(A) # only one entry left at the end
-        # end
-        # 4 => begin
-        #     M = 3 # the number of free dimensions after anchoring one dimension
-        #     A = ones(T, ntuple(_ -> 1, M)) # at initial level k=0, A is a 1×1×1 scalar "1"
-        #     @inbounds for k in 0:n-1
-        #         dp_data = hd.dp_data_list[k+1] # level k
-        #         dp_data_next = hd.dp_data_list[k+2] # level k+1 
+                        prev = A[I_2, I_3]
+                        prev == 0 && continue # skip zero entries                            
 
-        #         complement_subset_list = dp_data.complement_subset_list
-        #         insertion_next_index_list = dp_data.insertion_next_index_list
+                        for (pos_3, j_3) in enumerate(comp_3)
+                            new_subset_idx_3 = ins_idx_3[pos_3]
+                            for (pos_2, j_2) in enumerate(comp_2)
+                                new_subset_idx_2 = ins_idx_2[pos_2] # use precomputed insertion map
+                                parity = (pos_2 + pos_3 - M) & 1 # bitwise AND is slightly faster than modulo 2
 
-        #         A_next = zeros(T, ntuple(_ -> length(dp_data_next.subset_mask_list), M))
-        #         Tp_first_dim_anchored = Tp[k+1, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+                                val = Tp_first_dim_anchored[j_2, j_3] * prev
+                                if parity == 0
+                                    A_next[new_subset_idx_2, new_subset_idx_3] += val
+                                else
+                                    A_next[new_subset_idx_2, new_subset_idx_3] -= val
+                                end
+                            end
+                        end
 
-        #         # for better cache performance of reading `A[I_2, I_3, I_4]`, we need to loop over I_4 first, then I_3, then I_2
-        #         for (I_4, mask_4) in enumerate(dp_data.subset_mask_list)
-        #             comp_4 = complement_subset_list[I_4] # complement subsets as a list of tuple `[(j, bit(j)), ...]`
-        #             ins_idx_4 = insertion_next_index_list[I_4] # precomputed new index for each pos
-        #             for (I_3, mask_3) in enumerate(dp_data.subset_mask_list)
-        #                 comp_3 = complement_subset_list[I_3]
-        #                 ins_idx_3 = insertion_next_index_list[I_3]
-        #                 for (I_2, mask_2) in enumerate(dp_data.subset_mask_list)
-        #                     comp_2 = complement_subset_list[I_2]
-        #                     comp_2_length = length(comp_2)
-        #                     ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+                    end
+                end
+                (A, A_next) = (A_next, A) # swap ping-pong buffers
+            end
+            first(A) # only one entry left at the end
+        end
+        4 => begin
+            M = N - 1 # the number of free dimensions after anchoring one dimension
 
-        #                     prev = A[I_2, I_3, I_4]
-        #                     prev == 0 && continue # skip zero entries                            
+            max_len = 0 # maximal number of subset labels over all levels
+            for dp in hd.dp_data_list
+                l = length(dp.subset_mask_list)
+                if l > max_len
+                    max_len = l
+                end
+            end
 
-        #                     for (pos_4, j_4) in enumerate(comp_4) # macro `@simd` does not support enumerating. This is also slightly faster
-        #                         new_subset_idx_4 = ins_idx_4[pos_4]
-        #                         for (pos_3, j_3) in enumerate(comp_3)
-        #                             new_subset_idx_3 = ins_idx_3[pos_3]
-        #                             for pos_2 in 1:comp_2_length # slightly faster than enumerating and `eachindex(comp_2)`
-        #                                 j_2 = comp_2[pos_2]
-        #                                 new_subset_idx_2 = ins_idx_2[pos_2] # use precomputed insertion map
+            # ping–pong buffers
+            A = zeros(T, ntuple(_ -> max_len, M))
+            A_next = zeros(T, ntuple(_ -> max_len, M))
+            @inbounds A[1] = one(T) # initial condition at level k = 0: only [∅,∅,∅] nonzero; equivalent to `A[1,1,1] = 1`
 
-        #                                 parity = (pos_2 + pos_3 + pos_4 - M) & 1 # bitwise AND is slightly faster than modulo 2
-        #                                 val = Tp_first_dim_anchored[j_2, j_3, j_4] * prev
-        #                                 if parity == 0
-        #                                     A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] += val
-        #                                 else
-        #                                     A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] -= val
-        #                                 end
-        #                             end
-        #                         end
-        #                     end
-        #                 end
-        #             end
-        #         end
-        #         A = A_next # move to next level
-        #     end
-        #     first(A) # only one entry left at the end
-        # end
+            @inbounds for k in 0:n-1
+                dp_data = hd.dp_data_list[k+1] # level k
+                dp_data_next = hd.dp_data_list[k+2] # level k+1 
+                fill!(A_next, zero(T))
+
+                complement_subset_list = dp_data.complement_subset_list
+                insertion_next_index_list = dp_data.insertion_next_index_list
+                dp_data_subset_mask_list = dp_data.subset_mask_list
+
+                Tp_first_dim_anchored = Tp[k+1, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+                # for better cache performance of reading `A[I_2, I_3, I_4]`, we need to loop over I_4 first, then I_3, then I_2
+                for (I_4, _) in enumerate(dp_data_subset_mask_list) # slightly faster than `eachindex(...)`
+                    comp_4 = complement_subset_list[I_4] # complement subsets as a list of tuple `[(j, bit(j)), ...]`
+                    ins_idx_4 = insertion_next_index_list[I_4] # precomputed new index for each pos
+                    for (I_3, _) in enumerate(dp_data_subset_mask_list)
+                        comp_3 = complement_subset_list[I_3]
+                        ins_idx_3 = insertion_next_index_list[I_3]
+                        for (I_2, _) in enumerate(dp_data_subset_mask_list)
+                            comp_2 = complement_subset_list[I_2]
+                            ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+
+                            prev = A[I_2, I_3, I_4]
+                            prev == 0 && continue # skip zero entries                            
+
+                            for (pos_4, j_4) in enumerate(comp_4) # macro ` does not support enumerating. This is also slightly faster
+                                new_subset_idx_4 = ins_idx_4[pos_4]
+                                for (pos_3, j_3) in enumerate(comp_3)
+                                    new_subset_idx_3 = ins_idx_3[pos_3]
+                                    for (pos_2, j_2) in enumerate(comp_2)
+                                        new_subset_idx_2 = ins_idx_2[pos_2] # use precomputed insertion map
+                                        parity = (pos_2 + pos_3 + pos_4 - M) & 1 # bitwise AND is slightly faster than modulo 2
+
+                                        val = Tp_first_dim_anchored[j_2, j_3, j_4] * prev
+                                        if parity == 0
+                                            A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] += val
+                                        else
+                                            A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] -= val
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                (A, A_next) = (A_next, A) # swap ping-pong buffers
+            end
+            first(A) # only one entry left at the end
+        end
+        5 => begin
+            M = N - 1 # the number of free dimensions after anchoring one dimension
+
+            max_len = 0 # maximal number of subset labels over all levels
+            for dp in hd.dp_data_list
+                l = length(dp.subset_mask_list)
+                if l > max_len
+                    max_len = l
+                end
+            end
+
+            # ping–pong buffers
+            A = zeros(T, ntuple(_ -> max_len, M))
+            A_next = zeros(T, ntuple(_ -> max_len, M))
+            @inbounds A[1] = one(T) # initial condition at level k = 0: only [∅,∅,∅,∅] nonzero; equivalent to `A[1,1,1,1] = 1`
+
+            @inbounds for k in 0:n-1
+                dp_data = hd.dp_data_list[k+1] # level k
+                dp_data_next = hd.dp_data_list[k+2] # level k+1 
+                fill!(A_next, zero(T))
+
+                complement_subset_list = dp_data.complement_subset_list
+                insertion_next_index_list = dp_data.insertion_next_index_list
+                dp_data_subset_mask_list = dp_data.subset_mask_list
+
+                Tp_first_dim_anchored = Tp[k+1, :, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+
+                for (I_5, _) in enumerate(dp_data_subset_mask_list)
+                    comp_5 = complement_subset_list[I_5]
+                    ins_idx_5 = insertion_next_index_list[I_5]
+                    for (I_4, _) in enumerate(dp_data_subset_mask_list)
+                        comp_4 = complement_subset_list[I_4]
+                        ins_idx_4 = insertion_next_index_list[I_4]
+                        for (I_3, _) in enumerate(dp_data_subset_mask_list)
+                            comp_3 = complement_subset_list[I_3]
+                            ins_idx_3 = insertion_next_index_list[I_3]
+                            for (I_2, _) in enumerate(dp_data_subset_mask_list)
+                                comp_2 = complement_subset_list[I_2]
+                                ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+
+                                prev = A[I_2, I_3, I_4, I_5]
+                                prev == 0 && continue # skip zero entries
+
+                                for (pos_5, j_5) in enumerate(comp_5)
+                                    new_subset_idx_5 = ins_idx_5[pos_5]
+                                    for (pos_4, j_4) in enumerate(comp_4)
+                                        new_subset_idx_4 = ins_idx_4[pos_4]
+                                        for (pos_3, j_3) in enumerate(comp_3)
+                                            new_subset_idx_3 = ins_idx_3[pos_3]
+                                            for (pos_2, j_2) in enumerate(comp_2)
+                                                new_subset_idx_2 = ins_idx_2[pos_2] # use precomputed insertion map
+                                                parity = (pos_2 + pos_3 + pos_4 + pos_5 - M) & 1 # bitwise AND is slightly faster than modulo 2
+
+                                                val = Tp_first_dim_anchored[j_2, j_3, j_4, j_5] * prev
+                                                if parity == 0
+                                                    A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4, new_subset_idx_5] += val
+                                                else
+                                                    A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4, new_subset_idx_5] -= val
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                (A, A_next) = (A_next, A) # swap ping-pong buffers
+            end
+            first(A) # only one entry left at the end
+        end
         _ => begin # generic case (generated function design following the hand-written 3D/4D cases above)
-            _compute_hyperdet_generic(hd)
+            _compute_hyperdet_generic(hd, Tp)
         end
     end
 
@@ -477,8 +653,8 @@ end
 
 # test
 function run_test()
-    m = 5
-    n = 6
+    m = 4
+    n = 9
     T = randn(ComplexF64, ntuple(_ -> n, m)) # test tensor
     @show @btime compute_hyperdet(HyperDet($T))
 
