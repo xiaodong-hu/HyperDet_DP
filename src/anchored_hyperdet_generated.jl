@@ -293,140 +293,185 @@ end
 @inline _parity_bit(pos::Int) = (pos - 1) & 1  # 0,1,0,1,...
 
 
-
-
-
-
-# # Generic DP for all N ≥ 3 using the anchored dimension, with ping-pong buffers
-# function _compute_hyperdet_generic(hd::HyperDet{T,N}, Tp) where {T,N}
-#     # [TODO!]
-# end
-
-@generated function _compute_hyperdet_generic(hd::HyperDet{T,N}, Tp::AbstractArray{T,N}) where {T,N}
-    M = N - 1  # number of free dimensions
-
-    # --- build symbols per free dimension α = 2,...,N = M+1 ---
-    Is = [Symbol(:I_, d + 1) for d in 1:M]  # I_2, ..., I_{M+1}
-    comp_syms = [Symbol(:comp_, d + 1) for d in 1:M]
-    ins_syms = [Symbol(:ins_idx_, d + 1) for d in 1:M]
-    pos_syms = [Symbol(:pos_, d + 1) for d in 1:M]
-    j_syms = [Symbol(:j_, d + 1) for d in 1:M]
-    newidx_syms = [Symbol(:new_idx_, d + 1) for d in 1:M]
-
-    # prev = A[I_2, I_3, ..., I_{M+1}]
-    a_ref = Expr(:ref, :A, Is...)
-    get_prev = :(prev = @inbounds $a_ref)
-
-    # parity = (pos_2 + ... + pos_{M+1} - M) & 1
-    sum_expr = pos_syms[1]
-    for d in 2:M
-        sum_expr = :($sum_expr + $(pos_syms[d]))
+"Zero out active region 1:n in each of M dims (for ping–pong buffers)."
+@generated function _zero_active!(A::Array{T,M}, n::Int) where {T,M}
+    idxs = Vector{Symbol}(undef, M)
+    for d in 1:M
+        idxs[d] = Symbol(:i_, d)
     end
-    parity_expr = :(parity = ($sum_expr - $M) & 1)
+    aref = Expr(:ref, :A, idxs...)
+    inner = :($aref = zero(T))
 
-    # val = Tp[k1, j_2, j_3, ..., j_{M+1}] * prev
-    tp_ref = Expr(:ref, :Tp, :k1, j_syms...)
-    val_expr = :(val = @inbounds $tp_ref * prev)
-
-    # A_next[new_idx_2, new_idx_3, ..., new_idx_{M+1}] ±= val
-    a_next_ref = Expr(:ref, :A_next, newidx_syms...)
-    update_block = quote
-        $parity_expr
-        $val_expr
-        if parity == 0
-            @inbounds $a_next_ref += val
-        else
-            @inbounds $a_next_ref -= val
+    loop = inner
+    for d in M:-1:1
+        i = idxs[d]
+        loop = quote
+            @inbounds for $i in 1:n
+                $loop
+            end
         end
     end
 
-    # Wrap `update_block` inside the M complement loops over pos_α
-    inner = update_block
-    for d in M:-1:1
-        pos = pos_syms[d]
-        comp = comp_syms[d]
-        insv = ins_syms[d]
-        j = j_syms[d]
-        newi = newidx_syms[d]
+    return quote
+        $loop
+        return nothing
+    end
+end
 
-        loop = quote
+
+"Copy Tp[k1, :, :, ...] into preallocated Tp_k (M = N-1)."
+function _copy_Tp_slice!(Tp_k::Array{T,M}, Tp::AbstractArray{T,N}, k1::Int) where {T,M,N}
+    Tp_slice = Tp[k1, ntuple(_ -> Colon(), M)...]  # view is not recommended here due to heavy indexing later
+    copy!(Tp_k, Tp_slice)
+    return nothing
+end
+
+
+"One DP transition: A_next +=/=- Tp_k[...] * A[...] with fully unrolled loops in M dims."
+@generated function _dp_step_unrolled!(
+    A_next::Array{T,M},
+    A::Array{T,M},
+    dp_data::DP_Data,
+    Tp_k::Array{T,M},
+) where {T,M}
+
+    # Indices correspond to subset labels for dims 2..N, i.e. I_2..I_{M+1}
+    Is = Vector{Symbol}(undef, M)
+    compsyms = Vector{Symbol}(undef, M)
+    inssyms = Vector{Symbol}(undef, M)
+    possyms = Vector{Symbol}(undef, M)
+    jsyms = Vector{Symbol}(undef, M)
+    newsyms = Vector{Symbol}(undef, M)
+
+    @inbounds for d in 1:M
+        Is[d] = Symbol(:I_, d + 1)
+        compsyms[d] = Symbol(:comp_, d + 1)
+        inssyms[d] = Symbol(:ins_, d + 1)
+        possyms[d] = Symbol(:pos_, d + 1)
+        jsyms[d] = Symbol(:j_, d + 1)
+        newsyms[d] = Symbol(:newI_, d + 1)
+    end
+
+    Aref = Expr(:ref, :A, Is...)
+    A_nextref = Expr(:ref, :A_next, newsyms...)
+    Tpref = Expr(:ref, :Tp_k, jsyms...)
+
+    get_prev = :(prev = @inbounds $Aref)
+    cond_continue = :(iszero(prev) && continue)
+
+    # parity = xor(_parity_bit(pos_2), ..., _parity_bit(pos_{M+1}))
+    pexpr = :(_parity_bit($(possyms[1])))
+    @inbounds for d in 2:M
+        pexpr = :($pexpr ⊻ _parity_bit($(possyms[d])))
+    end
+    parity_stmt = :(parity = $pexpr)
+
+    val_stmt = :(val = @inbounds $Tpref * prev)
+
+    update_block = quote
+        $parity_stmt
+        $val_stmt
+        if parity == 0
+            @inbounds $A_nextref += val
+        else
+            @inbounds $A_nextref -= val
+        end
+    end
+
+    # Build complement-position loops: pos_{M+1} outer ... pos_2 inner (pos_2 innermost)
+    inner = update_block
+    @inbounds for d in M:-1:1
+        pos = possyms[d]
+        comp = compsyms[d]
+        ins = inssyms[d]
+        j = jsyms[d]
+        newI = newsyms[d]
+        inner = quote
             @inbounds for $pos in 1:length($comp)
                 $j = $comp[$pos]
-                $newi = $insv[$pos]
+                $newI = $ins[$pos]
                 $inner
             end
         end
-        inner = loop
     end
-    comp_loops = inner
 
-    # Core for a fixed (I_2,...,I_{M+1})
     core = quote
         $get_prev
-        iszero(prev) && continue
-        $comp_loops
+        $cond_continue
+        $inner
     end
 
-    # Wrap in the M outer loops over subset indices I_α
+    # Build subset-index loops: I_{M+1} outer ... I_2 inner (I_2 innermost)
     body = core
-    for d in M:-1:1
+    @inbounds for d in M:-1:1
         I = Is[d]
-        comp = comp_syms[d]
-        insv = ins_syms[d]
-
-        loop = quote
-            @inbounds for $I in eachindex(dp_masks)
-                $comp = complement_subset_list[$I]
-                $insv = insertion_next_index_list[$I]
+        comp = compsyms[d]
+        ins = inssyms[d]
+        body = quote
+            @inbounds for $I in 1:nk
+                $comp = comps[$I]
+                $ins = inslist[$I]
                 $body
             end
         end
-        body = loop
     end
-    i_loops = body
-
-    # dims = (max_len, max_len, ..., max_len) as a tuple Expr, built at gen-time
-    dims_expr = Expr(:tuple, (:(max_len) for _ in 1:M)...)
 
     return quote
-        @assert N ≥ 3
-        n = hd.order
-
-        # 1) maximal number of subset labels over all levels
-        max_len = 0
-        @inbounds for dp in hd.dp_data_list
-            l = length(dp.subset_mask_list)
-            if l > max_len
-                max_len = l
-            end
-        end
-
-        # 2) ping–pong buffers A, A_next of shape (max_len, ..., max_len)
-        A = zeros(T, $dims_expr)
-        A_next = zeros(T, $dims_expr)
-        @inbounds A[1] = one(T)  # A[1,1,...,1] = 1 (state [∅,...,∅])
-
-        # 3) DP recursion over k = 0,...,n-1
-        @inbounds for k in 0:(n-1)
-            dp_data = hd.dp_data_list[k+1]   # level k
-            fill!(A_next, zero(T))
-
-            complement_subset_list = dp_data.complement_subset_list
-            insertion_next_index_list = dp_data.insertion_next_index_list
-            dp_masks = dp_data.subset_mask_list
-
-            k1 = k + 1  # anchored index along dim 1 in Tp
-
-            $i_loops
-
-            # swap ping–pong buffers
-            A, A_next = A_next, A
-        end
-
-        # at level n only the full subset survives at index (1,1,...,1)
-        return first(A)
+        comps = dp_data.complement_subset_list
+        inslist = dp_data.insertion_next_index_list
+        nk = length(dp_data.subset_mask_list)
+        $body
+        return nothing
     end
 end
+
+
+# Generic DP for all N ≥ 3 using anchored dimension, with ping–pong buffers and Tp-slice buffer.
+function _compute_hyperdet_generic(hd::HyperDet{T,N}, Tp) where {T,N}
+    @assert N ≥ 3
+    M = N - 1
+    n = hd.order
+
+    # max_len = max_k binomial(n,k)
+    max_len = 0
+    @inbounds for dp in hd.dp_data_list
+        l = length(dp.subset_mask_list)
+        if l > max_len
+            max_len = l
+        end
+    end
+
+    # ping–pong buffers sized by max_len
+    A = zeros(T, ntuple(_ -> max_len, M))
+    A_next = zeros(T, ntuple(_ -> max_len, M))
+    @inbounds A[1] = one(T)   # equivalent to A[1,1,...,1] = 1
+
+    # contiguous slice buffer Tp_k[j2, j3, ..., j_{M+1}] for each k1
+    Tp_k = Array{T}(undef, ntuple(_ -> n, M))
+
+    @inbounds for k in 0:n-1
+        dp_data = hd.dp_data_list[k+1]   # level k
+        dp_data_next = hd.dp_data_list[k+2]   # level k+1
+
+        n_next = length(dp_data_next.subset_mask_list)
+
+        # Clear only active region in A_next
+        _zero_active!(A_next, n_next)
+
+        # Prepare dense contiguous Tp_k = Tp[k+1, :, :, ...]
+        _copy_Tp_slice!(Tp_k, Tp, k + 1)
+
+        # DP step (fully unrolled in M)
+        _dp_step_unrolled!(A_next, A, dp_data, Tp_k)
+
+        # swap buffers
+        A, A_next = A_next, A
+    end
+
+    return @inbounds first(A)
+end
+
+
 
 
 
@@ -457,25 +502,28 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
             # ping–pong buffers
             A = zeros(T, ntuple(_ -> max_len, M))
             A_next = zeros(T, ntuple(_ -> max_len, M))
-            @inbounds A[1] = one(T) # # initial condition at level k = 0: only [∅,∅] nonzero; equivalent to `A[1,1] = 1`
+            @inbounds A[1] = one(T) # initial condition at level k = 0
 
-            for k in 0:n-1
+            Tp_first_dim_anchored = Array{T}(undef, ntuple(_ -> n, M)) # preallocate the slice buffer for `Tp[k+1, :, :, :]` by fixing the first dim. Note: We will heavily indexing this sub-array, so `@view` is not recommended here 
+
+            @inbounds for k in 0:n-1
                 dp_data = hd.dp_data_list[k+1] # level k
                 dp_data_next = hd.dp_data_list[k+2] # level k+1 
-                fill!(A_next, zero(T))
 
                 complement_subset_list = dp_data.complement_subset_list
                 insertion_next_index_list = dp_data.insertion_next_index_list
                 dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                Tp_first_dim_anchored = Tp[k+1, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
-                # for better cache performance of reading `A[I_2, I_3]`, we need to loop over I_3 first, then I_2
+                fill!(A_next, zero(T))
+                copyto!(Tp_first_dim_anchored, Tp[k+1, (Colon() for _ in 1:M)...]) # heavy indexing, so `@view` is not recommended!
+
+                # for better cache performance of reading `A[I_2, I_3]`, we need to loop over I_3 first, then I_2. Note: `enumerate()` is slightly faster than `eachindex()`
                 for (I_3, _) in enumerate(dp_data_subset_mask_list)
                     comp_3 = complement_subset_list[I_3]
                     ins_idx_3 = insertion_next_index_list[I_3]
                     for (I_2, _) in enumerate(dp_data_subset_mask_list)
                         comp_2 = complement_subset_list[I_2]
-                        ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+                        ins_idx_2 = insertion_next_index_list[I_2]
 
                         prev = A[I_2, I_3]
                         prev == 0 && continue # skip zero entries                            
@@ -494,14 +542,13 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
                                 end
                             end
                         end
-
                     end
                 end
                 (A, A_next) = (A_next, A) # swap ping-pong buffers
             end
             first(A) # only one entry left at the end
         end
-        4 => begin
+        4 => begin # 4D case
             M = N - 1 # the number of free dimensions after anchoring one dimension
 
             max_len = 0 # maximal number of subset labels over all levels
@@ -515,33 +562,36 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
             # ping–pong buffers
             A = zeros(T, ntuple(_ -> max_len, M))
             A_next = zeros(T, ntuple(_ -> max_len, M))
-            @inbounds A[1] = one(T) # initial condition at level k = 0: only [∅,∅,∅] nonzero; equivalent to `A[1,1,1] = 1`
+            @inbounds A[1] = one(T) # initial condition at level k = 0
+
+            Tp_first_dim_anchored = Array{T}(undef, ntuple(_ -> n, M)) # preallocate the slice buffer for `Tp[k+1, :, :, :]` by fixing the first dim. Note: We will heavily indexing this sub-array, so `@view` is not recommended here 
 
             @inbounds for k in 0:n-1
                 dp_data = hd.dp_data_list[k+1] # level k
                 dp_data_next = hd.dp_data_list[k+2] # level k+1 
-                fill!(A_next, zero(T))
 
                 complement_subset_list = dp_data.complement_subset_list
                 insertion_next_index_list = dp_data.insertion_next_index_list
                 dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                Tp_first_dim_anchored = Tp[k+1, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
-                # for better cache performance of reading `A[I_2, I_3, I_4]`, we need to loop over I_4 first, then I_3, then I_2
-                for (I_4, _) in enumerate(dp_data_subset_mask_list) # slightly faster than `eachindex(...)`
-                    comp_4 = complement_subset_list[I_4] # complement subsets as a list of tuple `[(j, bit(j)), ...]`
-                    ins_idx_4 = insertion_next_index_list[I_4] # precomputed new index for each pos
+                fill!(A_next, zero(T))
+                copyto!(Tp_first_dim_anchored, Tp[k+1, (Colon() for _ in 1:M)...]) # heavy indexing, so `@view` is not recommended!
+
+                # for better cache performance of reading `A[I_2, I_3, I_4]`, we need to loop over I_4 first, then I_3, I_2. Note: `enumerate()` is slightly faster than `eachindex()`
+                for (I_4, _) in enumerate(dp_data_subset_mask_list)
+                    comp_4 = complement_subset_list[I_4]
+                    ins_idx_4 = insertion_next_index_list[I_4]
                     for (I_3, _) in enumerate(dp_data_subset_mask_list)
                         comp_3 = complement_subset_list[I_3]
                         ins_idx_3 = insertion_next_index_list[I_3]
                         for (I_2, _) in enumerate(dp_data_subset_mask_list)
                             comp_2 = complement_subset_list[I_2]
-                            ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+                            ins_idx_2 = insertion_next_index_list[I_2]
 
                             prev = A[I_2, I_3, I_4]
                             prev == 0 && continue # skip zero entries                            
 
-                            for (pos_4, j_4) in enumerate(comp_4) # macro ` does not support enumerating. This is also slightly faster
+                            for (pos_4, j_4) in enumerate(comp_4)
                                 new_subset_idx_4 = ins_idx_4[pos_4]
                                 for (pos_3, j_3) in enumerate(comp_3)
                                     new_subset_idx_3 = ins_idx_3[pos_3]
@@ -565,7 +615,7 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
             end
             first(A) # only one entry left at the end
         end
-        5 => begin
+        5 => begin # 5D case
             M = N - 1 # the number of free dimensions after anchoring one dimension
 
             max_len = 0 # maximal number of subset labels over all levels
@@ -579,19 +629,22 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
             # ping–pong buffers
             A = zeros(T, ntuple(_ -> max_len, M))
             A_next = zeros(T, ntuple(_ -> max_len, M))
-            @inbounds A[1] = one(T) # initial condition at level k = 0: only [∅,∅,∅,∅] nonzero; equivalent to `A[1,1,1,1] = 1`
+            @inbounds A[1] = one(T) # initial condition at level k = 0
+
+            Tp_first_dim_anchored = Array{T}(undef, ntuple(_ -> n, M)) # preallocate the slice buffer for `Tp[k+1, :, :, :]` by fixing the first dim. Note: We will heavily indexing this sub-array, so `@view` is not recommended here 
 
             @inbounds for k in 0:n-1
                 dp_data = hd.dp_data_list[k+1] # level k
                 dp_data_next = hd.dp_data_list[k+2] # level k+1 
-                fill!(A_next, zero(T))
 
                 complement_subset_list = dp_data.complement_subset_list
                 insertion_next_index_list = dp_data.insertion_next_index_list
                 dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                Tp_first_dim_anchored = Tp[k+1, :, :, :, :] # fixing the first dim to (k+1). We will heavily indexing this sub-array, so `@view` is not recommended here
+                fill!(A_next, zero(T))
+                copyto!(Tp_first_dim_anchored, Tp[k+1, (Colon() for _ in 1:M)...]) # heavy indexing, so `@view` is not recommended!
 
+                # for better cache performance of reading `A[I_2, I_3, I_4, I_5]`, we need to loop over I_5 first, then I_4, I_3, I_2. Note: `enumerate()` is slightly faster than `eachindex()`
                 for (I_5, _) in enumerate(dp_data_subset_mask_list)
                     comp_5 = complement_subset_list[I_5]
                     ins_idx_5 = insertion_next_index_list[I_5]
@@ -603,10 +656,10 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
                             ins_idx_3 = insertion_next_index_list[I_3]
                             for (I_2, _) in enumerate(dp_data_subset_mask_list)
                                 comp_2 = complement_subset_list[I_2]
-                                ins_idx_2 = insertion_next_index_list[I_2] # precomputed new index for each pos
+                                ins_idx_2 = insertion_next_index_list[I_2]
 
                                 prev = A[I_2, I_3, I_4, I_5]
-                                prev == 0 && continue # skip zero entries
+                                prev == 0 && continue # skip zero entries                            
 
                                 for (pos_5, j_5) in enumerate(comp_5)
                                     new_subset_idx_5 = ins_idx_5[pos_5]
