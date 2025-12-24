@@ -3,104 +3,8 @@ module Anchored_HyperDeterminant
 using LinearAlgebra, MLStyle
 using BenchmarkTools
 
+
 export HyperDet, DP_Data, compute_hyperdet
-
-
-"helper method to convert integer to `bitmask::UInt`"
-@inline _to_bits(x::Int)::UInt = one(UInt) << (x - 1) # also handle for x < 0
-"helper method to check if element `e` is in the mask"
-@inline _has(mask::UInt, e::Int) = (mask & _to_bits(e)) != 0
-
-
-"""
-Build ALL k-subsets of `[n]≡{1..n}` in _Lexicographical order_, Encoded as List of _Bitmasks_ 
----
-For each subset `[k]≡{e_1,...,e_k} ⊂ [n]`, the bitmask is defined by setting the i-th bit to 1 if `i ∈ {e_1, e_2, ..., e_k}`, and 0 otherwise. This can be encoded as `∑_{i=1} 2^{e_i-1}`, or `∑_{i=1} (one(UInt) << (e_i - 1)) ∈ UInt`.
-
-- Named Args:
-    - `order::Int`: the tensor order (the size of the full set `[n]`)
-    - `level::Int`: the k-subset length `k`
-- Returns:
-    - `subset_mask_list::Vector{UInt}`: the list of k-subset bitmasks
-
-The construction is implemented with a **DFS/backtracking** generator:
-> Basically, at entry `_rec(pos, last)`, it fixes the first `pos-1` entries of the _partial subset_ of the k-subset `partial_subset` (which is stored in values, not in bits), such that `1 ≤ partial_subset[1] < partial_subset[2] < … < partial_subset[pos-1] ≤ n`, with `last = partial_subset[pos-1]` (or `last = 0` if `pos == 1`). We then recursively call this method to fill the next entry `partial_subset[pos]` with all possible choices from `{last+1, last+2, ..., n-(k-pos)}`.
-
-"""
-function _build_subset_mask_list(; order::Int, level::Int)::Vector{UInt}
-    @assert 0 <= level <= order "Check Input: Invalid k-subset length! The level must be between 0 and `order`=$order."
-    subset_mask_list = Vector{UInt}()
-    sizehint!(subset_mask_list, binomial(order, level)) # preallocate space
-
-    # the **DFS/backtracking** generator
-    partial_subset = Vector{Int}(undef, level) # holds the current partial subset of the k-subset, as values (not bits)
-    function _rec(pos::Int, last::Int)
-        if pos <= level
-            # recursive case: after picking `e` at position `pos`, there must remain _at least_ `(level-pos)` number of larger elements to fill the remaining positions `pos+1,pos+1,...,level` for construction of the ascending-ordered k-subset. This fact bound the largest possible choice of `e` at position `pos` to be `order-(level-pos)`.
-            @inbounds for e in (last+1):(order-(level-pos))
-                partial_subset[pos] = e
-                _rec(pos + 1, e)
-            end
-        else
-            # base case: when `pos == level+1`, list `partial_subset` already contains a full increasingly-ordered k-subset. So we directly build its bitmask by OR-ing each element, and push the resulting mask to the list
-            mask = zero(UInt)
-            @inbounds for j in 1:level
-                mask |= _to_bits(partial_subset[j]) # set the j-th bit with bitwise OR operation
-            end
-            push!(subset_mask_list, mask)
-        end
-    end
-
-    if level == 0
-        push!(subset_mask_list, zero(UInt))
-    else
-        _rec(1, 0)
-    end
-
-    return subset_mask_list
-end
-
-
-
-function _build_mask_to_index_map(; subset_mask_list::Vector{UInt})::Dict{UInt,Int}
-    mask_to_index_map = Dict{UInt,Int}()
-    for (i, mask) in enumerate(subset_mask_list)
-        mask_to_index_map[mask] = i
-    end
-    return mask_to_index_map
-end
-
-
-"""
-Build the Complement Subset `[n]/[k]` for a Given k-subset Mask `bitmask([k])` in _Ascending Order_
----
-Here for future usage (see `compute_hyperdet()`), we store the _value_ of each element `j ∈ [n]/[k]` in the complement set, rather than storing the bitmask.
-
-- Named Args:
-    - `order::Int`: the tensor order (the size of the full set `[n]`)
-    - `subset_mask::UInt`: the k-subset mask
-"""
-function _build_complement_subset(; order::Int, subset_mask::UInt)::Vector{Int}
-    ordered_complement_subset_mask_list = Vector{Int}()
-    sizehint!(ordered_complement_subset_mask_list, order - count_ones(subset_mask)) # preallocate space
-    @inbounds for e in 1:order
-        if !_has(subset_mask, e)
-            push!(ordered_complement_subset_mask_list, e) # store value only
-        end
-    end
-    return ordered_complement_subset_mask_list
-end
-
-
-# build once per level k
-function _build_mask_to_index_table(n::Int, masks::Vector{UInt})::Vector{Int}
-    table = fill(0, 1 << n) # size 2^n, initialized to zero
-    @inbounds for (i, m) in enumerate(masks)
-        table[Int(m)+1] = i # +1 for 1-based indexing
-    end
-    return table
-end
-
 
 struct DP_Data
     dim::Int # tensor ndims
@@ -180,8 +84,127 @@ function _build_DP_data_list(; dim::Int, order::Int)
     return dp_data_list
 end
 
+const _DP_CACHE = Dict{Tuple{Int,Int},Vector{DP_Data}}()
+const _DP_CACHE_LOCK = ReentrantLock() # to ensure thread-safety
 
-mutable struct HyperDet{T,N}
+@inline function _dp_cached(dim::Int, order::Int)::Vector{DP_Data}
+    key = (dim, order)
+    cached = get(_DP_CACHE, key, nothing)
+    if cached !== nothing
+        return cached
+    end
+    lock(_DP_CACHE_LOCK) do
+        cached2 = get(_DP_CACHE, key, nothing)
+        if cached2 === nothing
+            _DP_CACHE[key] = _build_DP_data_list(dim=dim, order=order)
+        end
+    end
+    return _DP_CACHE[key]
+end
+
+
+
+
+
+"helper method to convert integer to `bitmask::UInt`"
+@inline _to_bits(x::Int)::UInt = one(UInt) << (x - 1) # also handle for x < 0
+"helper method to check if element `e` is in the mask"
+@inline _has(mask::UInt, e::Int) = (mask & _to_bits(e)) != 0
+
+
+"""
+Build ALL k-subsets of `[n]≡{1..n}` in _Lexicographical order_, Encoded as List of _Bitmasks_ 
+---
+For each subset `[k]≡{e_1,...,e_k} ⊂ [n]`, the bitmask is defined by setting the i-th bit to 1 if `i ∈ {e_1, e_2, ..., e_k}`, and 0 otherwise. This can be encoded as `∑_{i=1} 2^{e_i-1}`, or `∑_{i=1} (one(UInt) << (e_i - 1)) ∈ UInt`.
+
+- Named Args:
+    - `order::Int`: the tensor order (the size of the full set `[n]`)
+    - `level::Int`: the k-subset length `k`
+- Returns:
+    - `subset_mask_list::Vector{UInt}`: the list of k-subset bitmasks
+
+The construction is implemented with a **DFS/backtracking** generator:
+> Basically, at entry `_rec(pos, last)`, it fixes the first `pos-1` entries of the _partial subset_ of the k-subset `partial_subset` (which is stored in values, not in bits), such that `1 ≤ partial_subset[1] < partial_subset[2] < … < partial_subset[pos-1] ≤ n`, with `last = partial_subset[pos-1]` (or `last = 0` if `pos == 1`). We then recursively call this method to fill the next entry `partial_subset[pos]` with all possible choices from `{last+1, last+2, ..., n-(k-pos)}`.
+
+"""
+function _build_subset_mask_list(; order::Int, level::Int)::Vector{UInt}
+    @assert 0 <= level <= order "Check Input: Invalid k-subset length! The level must be between 0 and `order`=$order."
+    subset_mask_list = Vector{UInt}()
+    sizehint!(subset_mask_list, binomial(order, level)) # preallocate space
+
+    # the **DFS/backtracking** generator
+    partial_subset = Vector{Int}(undef, level) # holds the current partial subset of the k-subset, as values (not bits)
+    function _rec(pos::Int, last::Int)
+        if pos <= level
+            # recursive case: after picking `e` at position `pos`, there must remain _at least_ `(level-pos)` number of larger elements to fill the remaining positions `pos+1,pos+1,...,level` for construction of the ascending-ordered k-subset. This fact bound the largest possible choice of `e` at position `pos` to be `order-(level-pos)`.
+            @inbounds for e in (last+1):(order-(level-pos))
+                partial_subset[pos] = e
+                _rec(pos + 1, e)
+            end
+        else
+            # base case: when `pos == level+1`, list `partial_subset` already contains a full increasingly-ordered k-subset. So we directly build its bitmask by OR-ing each element, and push the resulting mask to the list
+            mask = zero(UInt)
+            @inbounds for j in 1:level
+                mask |= _to_bits(partial_subset[j]) # set the j-th bit with bitwise OR operation
+            end
+            push!(subset_mask_list, mask)
+        end
+    end
+
+    if level == 0
+        push!(subset_mask_list, zero(UInt))
+    else
+        _rec(1, 0)
+    end
+
+    return subset_mask_list
+end
+
+
+
+# function _build_mask_to_index_map(; subset_mask_list::Vector{UInt})::Dict{UInt,Int}
+#     mask_to_index_map = Dict{UInt,Int}()
+#     for (i, mask) in enumerate(subset_mask_list)
+#         mask_to_index_map[mask] = i
+#     end
+#     return mask_to_index_map
+# end
+
+
+"""
+Build the Complement Subset `[n]/[k]` for a Given k-subset Mask `bitmask([k])` in _Ascending Order_
+---
+Here for future usage (see `compute_hyperdet()`), we store the _value_ of each element `j ∈ [n]/[k]` in the complement set, rather than storing the bitmask.
+
+- Named Args:
+    - `order::Int`: the tensor order (the size of the full set `[n]`)
+    - `subset_mask::UInt`: the k-subset mask
+"""
+function _build_complement_subset(; order::Int, subset_mask::UInt)::Vector{Int}
+    ordered_complement_subset_mask_list = Vector{Int}()
+    sizehint!(ordered_complement_subset_mask_list, order - count_ones(subset_mask)) # preallocate space
+    @inbounds for e in 1:order
+        if !_has(subset_mask, e)
+            push!(ordered_complement_subset_mask_list, e) # store value only
+        end
+    end
+    return ordered_complement_subset_mask_list
+end
+
+
+# build once per level k
+function _build_mask_to_index_table(n::Int, masks::Vector{UInt})::Vector{Int}
+    table = fill(0, 1 << n) # size 2^n, initialized to zero
+    @inbounds for (i, m) in enumerate(masks)
+        table[Int(m)+1] = i # +1 for 1-based indexing
+    end
+    return table
+end
+
+
+
+
+struct HyperDet{T,N}
     dim::Int
     order::Int # the tensor size for each dimension (assume cubic)
 
@@ -189,7 +212,7 @@ mutable struct HyperDet{T,N}
     fusion_tensor::Array{T,N} # the cubic fusion tensor
 
     dp_data_list::Vector{DP_Data} # the full list of DP data for k=1..n
-    hyperdet_value::T
+    # hyperdet_value::T
 end
 
 
@@ -205,10 +228,11 @@ function HyperDet(fusion_tensor::Array{T,N}; anchor_dim::Int=1) where {T,N}
     order = size(fusion_tensor, 1)
     @assert all(size(fusion_tensor, d) == order for d in 1:N) "Currently only support cubic tensors."
 
-    dp_data_list = _build_DP_data_list(dim=dim, order=order)
+    # dp_data_list = _build_DP_data_list(dim=dim, order=order)
+    dp_data_list = _dp_cached(dim, order)
 
-    hyperdet_value = zero(T)
-    return HyperDet(dim, order, anchor_dim, fusion_tensor, dp_data_list, hyperdet_value)
+    # hyperdet_value = zero(T)
+    return HyperDet(dim, order, anchor_dim, fusion_tensor, dp_data_list)
 end
 
 
@@ -688,7 +712,7 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
         end
     end
 
-    hd.hyperdet_value = hyperdet_value
+    # hd.hyperdet_value = hyperdet_value
     return hyperdet_value
 end
 
