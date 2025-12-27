@@ -447,266 +447,268 @@ function compute_hyperdet(hd::HyperDet{T,N})::T where {T,N}
     hyperdet_value = MLStyle.@match N begin
         1 => Tp[1] # 1D case, just return the only entry
         2 => det(Tp) # 2D case, just return the determinant
-        3 => begin # 3D case
-            M = N - 1 # the number of free dimensions after anchoring one dimension
-            max_len = 0 # maximal number of subset labels over all levels
-            for dp in hd.dp_data_list
-                l = length(dp.subset_mask_list)
-                if l > max_len
-                    max_len = l
-                end
-            end
+        # 3 => begin # 3D case
+        #     M = N - 1 # the number of free dimensions after anchoring one dimension
+        #     max_len = 0 # maximal number of subset labels over all levels
+        #     for dp in hd.dp_data_list
+        #         l = length(dp.subset_mask_list)
+        #         if l > max_len
+        #             max_len = l
+        #         end
+        #     end
 
-            # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
-            A = zeros(T, max_len^M)
-            A_next = zeros(T, max_len^M)
-            @inbounds A[1] = one(T) # initial condition at level k = 0
+        #     # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
+        #     A = zeros(T, max_len^M)
+        #     A_next = zeros(T, max_len^M)
+        #     @inbounds A[1] = one(T) # initial condition at level k = 0
 
-            Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
+        #     Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
 
-            @inbounds for k in 1:n
-                dp_data = hd.dp_data_list[k] # level k
-                dp_data_next = hd.dp_data_list[k+1] # level k+1 
+        #     @inbounds for k in 1:n
+        #         dp_data = hd.dp_data_list[k] # level k
+        #         dp_data_next = hd.dp_data_list[k+1] # level k+1 
 
-                complement_subset_list = dp_data.complement_subset_list
-                insertion_next_index_list = dp_data.insertion_next_index_list
-                dp_data_subset_mask_list = dp_data.subset_mask_list
+        #         complement_subset_list = dp_data.complement_subset_list
+        #         insertion_next_index_list = dp_data.insertion_next_index_list
+        #         dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                fill!(A_next, zero(T))
-                copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
+        #         fill!(A_next, zero(T))
+        #         copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
 
-                for (I_3, _) in enumerate(dp_data_subset_mask_list)
-                    comp_3 = complement_subset_list[I_3]
-                    ins_3 = insertion_next_index_list[I_3]
-                    for (pos_3, j_3) in enumerate(comp_3)
-                        new_I_3 = ins_3[pos_3]
-                        parity_3 = (pos_3 - 1) & 1
+        #         for (I_3, _) in enumerate(dp_data_subset_mask_list)
+        #             comp_3 = complement_subset_list[I_3]
+        #             ins_3 = insertion_next_index_list[I_3]
+        #             for (pos_3, j_3) in enumerate(comp_3)
+        #                 new_I_3 = ins_3[pos_3]
+        #                 parity_3 = (pos_3 - 1) & 1
 
-                        for (I_2, _) in enumerate(dp_data_subset_mask_list)
-                            comp_2 = complement_subset_list[I_2]
-                            ins_2 = insertion_next_index_list[I_2]
+        #                 for (I_2, _) in enumerate(dp_data_subset_mask_list)
+        #                     comp_2 = complement_subset_list[I_2]
+        #                     ins_2 = insertion_next_index_list[I_2]
 
-                            prev = A[I_2+(I_3-1)*max_len] # linear index with I_2 running the fastest
-                            for (pos_2, j_2) in enumerate(comp_2)
-                                new_I_2 = ins_2[pos_2]
-                                parity_2 = (pos_2 - 1) & 1
+        #                     prev = A[I_2+(I_3-1)*max_len] # linear index with I_2 running the fastest
+        #                     for (pos_2, j_2) in enumerate(comp_2)
+        #                         new_I_2 = ins_2[pos_2]
+        #                         parity_2 = (pos_2 - 1) & 1
 
-                                # `@fastmath` macro is used for further speedup (about 14%)
-                                parity = @fastmath parity_2 ⊻ parity_3
-                                val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n] * prev
-                                if iszero(parity)
-                                    @fastmath A_next[new_I_2+(new_I_3-1)*max_len] += val
-                                else
-                                    @fastmath A_next[new_I_2+(new_I_3-1)*max_len] -= val
-                                end
-                            end
-                        end
-                    end
-                end
-                (A, A_next) = (A_next, A) # swap ping-pong buffers
-            end
-            first(A) # only one entry left at the end
-        end
-        4 => begin # 4D case
-            M = N - 1 # the number of free dimensions after anchoring one dimension
-            max_len = 0 # maximal number of subset labels over all levels
-            for dp in hd.dp_data_list
-                l = length(dp.subset_mask_list)
-                if l > max_len
-                    max_len = l
-                end
-            end
+        #                         # `@fastmath` macro is used for further speedup (about 14%)
+        #                         parity = @fastmath parity_2 ⊻ parity_3
+        #                         val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n] * prev
+        #                         if iszero(parity)
+        #                             @fastmath A_next[new_I_2+(new_I_3-1)*max_len] += val
+        #                         else
+        #                             @fastmath A_next[new_I_2+(new_I_3-1)*max_len] -= val
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #         (A, A_next) = (A_next, A) # swap ping-pong buffers
+        #     end
+        #     first(A) # only one entry left at the end
+        # end
+        # 4 => begin # 4D case
+        #     M = N - 1 # the number of free dimensions after anchoring one dimension
+        #     max_len = 0 # maximal number of subset labels over all levels
+        #     for dp in hd.dp_data_list
+        #         l = length(dp.subset_mask_list)
+        #         if l > max_len
+        #             max_len = l
+        #         end
+        #     end
 
-            # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
-            A = zeros(T, max_len^M)
-            A_next = zeros(T, max_len^M)
-            @inbounds A[1] = one(T) # initial condition at level k = 0
+        #     # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
+        #     A = zeros(T, max_len^M)
+        #     A_next = zeros(T, max_len^M)
+        #     @inbounds A[1] = one(T) # initial condition at level k = 0
 
-            Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
+        #     Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
 
-            @inbounds for k in 1:n
-                dp_data = hd.dp_data_list[k] # level k
-                dp_data_next = hd.dp_data_list[k+1] # level k+1 
+        #     @inbounds for k in 1:n
+        #         dp_data = hd.dp_data_list[k] # level k
+        #         dp_data_next = hd.dp_data_list[k+1] # level k+1 
 
-                complement_subset_list = dp_data.complement_subset_list
-                insertion_next_index_list = dp_data.insertion_next_index_list
-                dp_data_subset_mask_list = dp_data.subset_mask_list
+        #         complement_subset_list = dp_data.complement_subset_list
+        #         insertion_next_index_list = dp_data.insertion_next_index_list
+        #         dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                fill!(A_next, zero(T))
-                copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
+        #         fill!(A_next, zero(T))
+        #         copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
 
-                for (I_4, _) in enumerate(dp_data_subset_mask_list)
-                    comp_4 = complement_subset_list[I_4]
-                    ins_4 = insertion_next_index_list[I_4]
-                    for (pos_4, j_4) in enumerate(comp_4)
-                        new_I_4 = ins_4[pos_4]
-                        parity_4 = (pos_4 - 1) & 1
+        #         for (I_4, _) in enumerate(dp_data_subset_mask_list)
+        #             comp_4 = complement_subset_list[I_4]
+        #             ins_4 = insertion_next_index_list[I_4]
+        #             for (pos_4, j_4) in enumerate(comp_4)
+        #                 new_I_4 = ins_4[pos_4]
+        #                 parity_4 = (pos_4 - 1) & 1
 
-                        for (I_3, _) in enumerate(dp_data_subset_mask_list)
-                            comp_3 = complement_subset_list[I_3]
-                            ins_3 = insertion_next_index_list[I_3]
-                            for (pos_3, j_3) in enumerate(comp_3)
-                                new_I_3 = ins_3[pos_3]
-                                parity_3 = (pos_3 - 1) & 1
+        #                 for (I_3, _) in enumerate(dp_data_subset_mask_list)
+        #                     comp_3 = complement_subset_list[I_3]
+        #                     ins_3 = insertion_next_index_list[I_3]
+        #                     for (pos_3, j_3) in enumerate(comp_3)
+        #                         new_I_3 = ins_3[pos_3]
+        #                         parity_3 = (pos_3 - 1) & 1
 
-                                for (I_2, _) in enumerate(dp_data_subset_mask_list)
-                                    comp_2 = complement_subset_list[I_2]
-                                    ins_2 = insertion_next_index_list[I_2]
+        #                         for (I_2, _) in enumerate(dp_data_subset_mask_list)
+        #                             comp_2 = complement_subset_list[I_2]
+        #                             ins_2 = insertion_next_index_list[I_2]
 
-                                    prev = A[I_2+(I_3-1)*max_len+(I_4-1)*max_len*max_len] # linear index with I_2 running the fastest
-                                    for (pos_2, j_2) in enumerate(comp_2)
-                                        new_I_2 = ins_2[pos_2]
-                                        parity_2 = (pos_2 - 1) & 1
+        #                             prev = @fastmath A[I_2+(I_3-1)*max_len+(I_4-1)*max_len*max_len] # linear index with I_2 running the fastest
+        #                             for (pos_2, j_2) in enumerate(comp_2)
+        #                                 new_I_2 = ins_2[pos_2]
+        #                                 parity_2 = (pos_2 - 1) & 1
 
-                                        # `@fastmath` macro is used for further speedup (about 14%)
-                                        parity = @fastmath parity_2 ⊻ parity_3 ⊻ parity_4
-                                        val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n+(j_4-1)*n*n] * prev
-                                        if iszero(parity)
-                                            @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len] += val
-                                        else
-                                            @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len] -= val
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-                (A, A_next) = (A_next, A) # swap ping-pong buffers
-            end
-            first(A) # only one entry left at the end
+        #                                 # `@fastmath` macro is used for further speedup (about 14%)
+        #                                 parity = @fastmath parity_2 ⊻ parity_3 ⊻ parity_4
+        #                                 val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n+(j_4-1)*n*n] * prev
+
+        #                                 new_dp_idx = @fastmath new_I_2 + (new_I_3 - 1) * max_len + (new_I_4 - 1) * max_len * max_len
+        #                                 if iszero(parity)
+        #                                     A_next[new_dp_idx] += val
+        #                                 else
+        #                                     A_next[new_dp_idx] -= val
+        #                                 end
+        #                             end
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #         (A, A_next) = (A_next, A) # swap ping-pong buffers
+        #     end
+        #     first(A) # only one entry left at the end
 
 
-            # # ping–pong buffers
-            # A = zeros(T, ntuple(_ -> max_len, M))
-            # A_next = zeros(T, ntuple(_ -> max_len, M))
-            # @inbounds A[1] = one(T) # initial condition at level k = 0
+        #     # # ping–pong buffers
+        #     # A = zeros(T, ntuple(_ -> max_len, M))
+        #     # A_next = zeros(T, ntuple(_ -> max_len, M))
+        #     # @inbounds A[1] = one(T) # initial condition at level k = 0
 
-            # Tp_first_dim_anchored = Array{T}(undef, ntuple(_ -> n, M)) # preallocate the slice buffer for `Tp[k+1, :, :, :]` by fixing the first dim
-            # @inbounds for k in 0:n-1
-            #     dp_data = hd.dp_data_list[k+1] # level k
-            #     dp_data_next = hd.dp_data_list[k+2] # level k+1 
+        #     # Tp_first_dim_anchored = Array{T}(undef, ntuple(_ -> n, M)) # preallocate the slice buffer for `Tp[k+1, :, :, :]` by fixing the first dim
+        #     # @inbounds for k in 0:n-1
+        #     #     dp_data = hd.dp_data_list[k+1] # level k
+        #     #     dp_data_next = hd.dp_data_list[k+2] # level k+1 
 
-            #     complement_subset_list = dp_data.complement_subset_list
-            #     insertion_next_index_list = dp_data.insertion_next_index_list
-            #     dp_data_subset_mask_list = dp_data.subset_mask_list
+        #     #     complement_subset_list = dp_data.complement_subset_list
+        #     #     insertion_next_index_list = dp_data.insertion_next_index_list
+        #     #     dp_data_subset_mask_list = dp_data.subset_mask_list
 
-            #     fill!(A_next, zero(T))
-            #     copyto!(Tp_first_dim_anchored, Tp[k+1, (Colon() for _ in 1:M)...]) # heavy indexing, so `@view` will be 1.5 times slower here
+        #     #     fill!(A_next, zero(T))
+        #     #     copyto!(Tp_first_dim_anchored, Tp[k+1, (Colon() for _ in 1:M)...]) # heavy indexing, so `@view` will be 1.5 times slower here
 
-            #     # for better cache performance, we need to loop innermost index first. Note: `enumerate()` is somehow slightly faster than `eachindex()`
-            #     for (I_4, _) in enumerate(dp_data_subset_mask_list)
-            #         comp_4 = complement_subset_list[I_4]
-            #         ins_idx_4 = insertion_next_index_list[I_4]
-            #         for (I_3, _) in enumerate(dp_data_subset_mask_list)
-            #             comp_3 = complement_subset_list[I_3]
-            #             ins_idx_3 = insertion_next_index_list[I_3]
-            #             for (I_2, _) in enumerate(dp_data_subset_mask_list)
-            #                 comp_2 = complement_subset_list[I_2]
-            #                 ins_idx_2 = insertion_next_index_list[I_2]
+        #     #     # for better cache performance, we need to loop innermost index first. Note: `enumerate()` is somehow slightly faster than `eachindex()`
+        #     #     for (I_4, _) in enumerate(dp_data_subset_mask_list)
+        #     #         comp_4 = complement_subset_list[I_4]
+        #     #         ins_idx_4 = insertion_next_index_list[I_4]
+        #     #         for (I_3, _) in enumerate(dp_data_subset_mask_list)
+        #     #             comp_3 = complement_subset_list[I_3]
+        #     #             ins_idx_3 = insertion_next_index_list[I_3]
+        #     #             for (I_2, _) in enumerate(dp_data_subset_mask_list)
+        #     #                 comp_2 = complement_subset_list[I_2]
+        #     #                 ins_idx_2 = insertion_next_index_list[I_2]
 
-            #                 prev = A[I_2, I_3, I_4]
-            #                 for (pos_4, j_4) in enumerate(comp_4)
-            #                     new_subset_idx_4 = ins_idx_4[pos_4]
-            #                     for (pos_3, j_3) in enumerate(comp_3)
-            #                         new_subset_idx_3 = ins_idx_3[pos_3]
-            #                         for (pos_2, j_2) in enumerate(comp_2)
-            #                             new_subset_idx_2 = ins_idx_2[pos_2]
+        #     #                 prev = A[I_2, I_3, I_4]
+        #     #                 for (pos_4, j_4) in enumerate(comp_4)
+        #     #                     new_subset_idx_4 = ins_idx_4[pos_4]
+        #     #                     for (pos_3, j_3) in enumerate(comp_3)
+        #     #                         new_subset_idx_3 = ins_idx_3[pos_3]
+        #     #                         for (pos_2, j_2) in enumerate(comp_2)
+        #     #                             new_subset_idx_2 = ins_idx_2[pos_2]
 
-            #                             parity = (pos_2 + pos_3 + pos_4 - M) & 1 # bitwise AND is slightly faster than modulo 2
-            #                             val = Tp_first_dim_anchored[j_2, j_3, j_4] * prev
-            #                             if iszero(parity)
-            #                                 A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] += val
-            #                             else
-            #                                 A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] -= val
-            #                             end
-            #                         end
-            #                     end
-            #                 end
-            #             end
-            #         end
-            #     end
-            #     (A, A_next) = (A_next, A) # swap ping-pong buffers
-            # end
-            # first(A) # only one entry left at the end
-        end
-        5 => begin # 5D case
-            M = N - 1 # the number of free dimensions after anchoring one dimension
-            max_len = 0 # maximal number of subset labels over all levels
-            for dp in hd.dp_data_list
-                l = length(dp.subset_mask_list)
-                if l > max_len
-                    max_len = l
-                end
-            end
+        #     #                             parity = (pos_2 + pos_3 + pos_4 - M) & 1 # bitwise AND is slightly faster than modulo 2
+        #     #                             val = Tp_first_dim_anchored[j_2, j_3, j_4] * prev
+        #     #                             if iszero(parity)
+        #     #                                 A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] += val
+        #     #                             else
+        #     #                                 A_next[new_subset_idx_2, new_subset_idx_3, new_subset_idx_4] -= val
+        #     #                             end
+        #     #                         end
+        #     #                     end
+        #     #                 end
+        #     #             end
+        #     #         end
+        #     #     end
+        #     #     (A, A_next) = (A_next, A) # swap ping-pong buffers
+        #     # end
+        #     # first(A) # only one entry left at the end
+        # end
+        # 5 => begin # 5D case
+        #     M = N - 1 # the number of free dimensions after anchoring one dimension
+        #     max_len = 0 # maximal number of subset labels over all levels
+        #     for dp in hd.dp_data_list
+        #         l = length(dp.subset_mask_list)
+        #         if l > max_len
+        #             max_len = l
+        #         end
+        #     end
 
-            # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
-            A = zeros(T, max_len^M)
-            A_next = zeros(T, max_len^M)
-            @inbounds A[1] = one(T) # initial condition at level k = 0
+        #     # ping–pong buffers. We flatten `A` and `A_next` to speed up indexing in the very deep loops below
+        #     A = zeros(T, max_len^M)
+        #     A_next = zeros(T, max_len^M)
+        #     @inbounds A[1] = one(T) # initial condition at level k = 0
 
-            Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
+        #     Tp_first_dim_anchored = zeros(T, n^M) # preallocate the flattened slice buffer. The linear index has j2 running the fastest: idx = j2 + n*(j3-1) + n^2*(j4-1) + ...
 
-            @inbounds for k in 1:n
-                dp_data = hd.dp_data_list[k] # level k
-                dp_data_next = hd.dp_data_list[k+1] # level k+1 
+        #     @inbounds for k in 1:n
+        #         dp_data = hd.dp_data_list[k] # level k
+        #         dp_data_next = hd.dp_data_list[k+1] # level k+1 
 
-                complement_subset_list = dp_data.complement_subset_list
-                insertion_next_index_list = dp_data.insertion_next_index_list
-                dp_data_subset_mask_list = dp_data.subset_mask_list
+        #         complement_subset_list = dp_data.complement_subset_list
+        #         insertion_next_index_list = dp_data.insertion_next_index_list
+        #         dp_data_subset_mask_list = dp_data.subset_mask_list
 
-                fill!(A_next, zero(T))
-                copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
+        #         fill!(A_next, zero(T))
+        #         copyto!(Tp_first_dim_anchored, Tp[k, (Colon() for _ in 1:M)...]) # `@view` slow down here since we have doing heavy indexing here. Note: `copyto!()` automatically flattens the data into 1D, so `vec()` with extra allocation is not needed
 
-                for (I_5, _) in enumerate(dp_data_subset_mask_list)
-                    comp_5 = complement_subset_list[I_5]
-                    ins_5 = insertion_next_index_list[I_5]
-                    for (pos_5, j_5) in enumerate(comp_5)
-                        new_I_5 = ins_5[pos_5]
-                        parity_5 = (pos_5 - 1) & 1
-                        for (I_4, _) in enumerate(dp_data_subset_mask_list)
-                            comp_4 = complement_subset_list[I_4]
-                            ins_4 = insertion_next_index_list[I_4]
-                            for (pos_4, j_4) in enumerate(comp_4)
-                                new_I_4 = ins_4[pos_4]
-                                parity_4 = (pos_4 - 1) & 1
+        #         for (I_5, _) in enumerate(dp_data_subset_mask_list)
+        #             comp_5 = complement_subset_list[I_5]
+        #             ins_5 = insertion_next_index_list[I_5]
+        #             for (pos_5, j_5) in enumerate(comp_5)
+        #                 new_I_5 = ins_5[pos_5]
+        #                 parity_5 = (pos_5 - 1) & 1
+        #                 for (I_4, _) in enumerate(dp_data_subset_mask_list)
+        #                     comp_4 = complement_subset_list[I_4]
+        #                     ins_4 = insertion_next_index_list[I_4]
+        #                     for (pos_4, j_4) in enumerate(comp_4)
+        #                         new_I_4 = ins_4[pos_4]
+        #                         parity_4 = (pos_4 - 1) & 1
 
-                                for (I_3, _) in enumerate(dp_data_subset_mask_list)
-                                    comp_3 = complement_subset_list[I_3]
-                                    ins_3 = insertion_next_index_list[I_3]
-                                    for (pos_3, j_3) in enumerate(comp_3)
-                                        new_I_3 = ins_3[pos_3]
-                                        parity_3 = (pos_3 - 1) & 1
+        #                         for (I_3, _) in enumerate(dp_data_subset_mask_list)
+        #                             comp_3 = complement_subset_list[I_3]
+        #                             ins_3 = insertion_next_index_list[I_3]
+        #                             for (pos_3, j_3) in enumerate(comp_3)
+        #                                 new_I_3 = ins_3[pos_3]
+        #                                 parity_3 = (pos_3 - 1) & 1
 
-                                        for (I_2, _) in enumerate(dp_data_subset_mask_list)
-                                            comp_2 = complement_subset_list[I_2]
-                                            ins_2 = insertion_next_index_list[I_2]
+        #                                 for (I_2, _) in enumerate(dp_data_subset_mask_list)
+        #                                     comp_2 = complement_subset_list[I_2]
+        #                                     ins_2 = insertion_next_index_list[I_2]
 
-                                            prev = A[I_2+(I_3-1)*max_len+(I_4-1)*max_len*max_len+(I_5-1)*max_len*max_len*max_len] # linear index with I_2 running the fastest
-                                            for (pos_2, j_2) in enumerate(comp_2)
-                                                new_I_2 = ins_2[pos_2]
-                                                parity_2 = (pos_2 - 1) & 1
+        #                                     prev = A[I_2+(I_3-1)*max_len+(I_4-1)*max_len*max_len+(I_5-1)*max_len*max_len*max_len] # linear index with I_2 running the fastest
+        #                                     for (pos_2, j_2) in enumerate(comp_2)
+        #                                         new_I_2 = ins_2[pos_2]
+        #                                         parity_2 = (pos_2 - 1) & 1
 
-                                                # `@fastmath` macro is used for further speedup (about 14%)
-                                                parity = @fastmath parity_2 ⊻ parity_3 ⊻ parity_4 ⊻ parity_5
-                                                val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n+(j_4-1)*n*n+(j_5-1)*n*n*n] * prev
-                                                if iszero(parity)
-                                                    @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len+(new_I_5-1)*max_len*max_len*max_len] += val
-                                                else
-                                                    @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len+(new_I_5-1)*max_len*max_len*max_len] -= val
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-                (A, A_next) = (A_next, A) # swap ping-pong buffers
-            end
-            first(A) # only one entry left at the end
-        end
+        #                                         # `@fastmath` macro is used for further speedup (about 14%)
+        #                                         parity = @fastmath parity_2 ⊻ parity_3 ⊻ parity_4 ⊻ parity_5
+        #                                         val = @fastmath Tp_first_dim_anchored[j_2+(j_3-1)*n+(j_4-1)*n*n+(j_5-1)*n*n*n] * prev
+        #                                         if iszero(parity)
+        #                                             @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len+(new_I_5-1)*max_len*max_len*max_len] += val
+        #                                         else
+        #                                             @fastmath A_next[new_I_2+(new_I_3-1)*max_len+(new_I_4-1)*max_len*max_len+(new_I_5-1)*max_len*max_len*max_len] -= val
+        #                                         end
+        #                                     end
+        #                                 end
+        #                             end
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #         (A, A_next) = (A_next, A) # swap ping-pong buffers
+        #     end
+        #     first(A) # only one entry left at the end
+        # end
         _ => begin # generic case (generated function design following the hand-written 3D/4D/5D cases above), with almost zero performance downgrading!
             _compute_hyperdet_generic(hd, Tp)
         end
@@ -723,13 +725,7 @@ end
 
 
 # test
-function run_test()
-    m = 4
-    n = 9
-    T = randn(ComplexF64, ntuple(_ -> n, m)) # test tensor
-    hd = HyperDet(T, anchor_dim=1)
-    @show @btime compute_hyperdet($hd)
-
+function run_test(; run_bench::Bool=true)
     begin # check
         m = 4
         n = 2
@@ -737,6 +733,24 @@ function run_test()
         @show res = compute_hyperdet(HyperDet(T))
         @assert res ≈ 2.7755575615628914E-17
     end
+
+    begin # check
+        m = 3
+        n = 2
+        @show T = reshape(0:0.1:0.7, ntuple(_ -> n, m)) |> collect # test tensor
+        @show res = compute_hyperdet(HyperDet(T))
+        @assert res ≈ -0.16
+    end
+
+    if run_bench
+        m = 4
+        n = 9
+        T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
+
+        hd = HyperDet(T)
+        @show @btime compute_hyperdet($hd)
+    end
+
 end
 
 end # end module
