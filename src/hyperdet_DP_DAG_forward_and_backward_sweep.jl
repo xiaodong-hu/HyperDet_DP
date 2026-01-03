@@ -175,181 +175,11 @@ end
 @inline pos_parity(pos::Int) = (pos - 1) & 1
 
 
-"add a method to directly compute hyperdet from the fusion tensor"
-function compute_hyperdet_and_gradient(fusion_tensor::Array{T,M}; anchored_dim::Int=1) where {T,M}
-    return compute_hyperdet_and_gradient(HyperDet(fusion_tensor; anchored_dim=anchored_dim))
-end
-
-
-
-
-
-
-"Generated function to compute hyperdeterminant for generic `M ≥ 3`"
-@generated function _compute_hyperdet_generic(hd::HyperDet{T,M}, fusion_tensor::AbstractArray{T,M}) where {T,M}
-    M >= 3 || error("M must be ≥ 3")
-    n_partons = M - 1
-    max_pow = M - 2
-
-    i_sym(d) = Symbol("i$(d)")
-    pos_sym(d) = Symbol("pos_$(d)")
-    j_sym(d) = Symbol("j_$(d)")
-    newi_sym(d) = Symbol("new_i$(d)")
-    par_sym(d) = Symbol("parity_$(d)")
-    comp_sym(d) = Symbol("complement_set_$(d)")
-    ins_sym(d) = Symbol("insertion_idx_list_$(d)")
-
-    maxlen_pow_sym(p) = Symbol("max_len_pow_$(p)")
-    n_pow_sym(p) = Symbol("n_pow_$(p)")
-
-    # --- precompute powers (max_len_pow_p, n_pow_p) ---
-    pow_stmts = Expr[]
-    if max_pow >= 1
-        push!(pow_stmts, :($(maxlen_pow_sym(1)) = max_len))
-        push!(pow_stmts, :($(n_pow_sym(1)) = n))
-        for p in 2:max_pow
-            push!(pow_stmts, :($(maxlen_pow_sym(p)) = $(maxlen_pow_sym(p - 1)) * max_len))
-            push!(pow_stmts, :($(n_pow_sym(p)) = $(n_pow_sym(p - 1)) * n))
-        end
-    end
-
-    # dp_state_idx = i2 + Σ_{d=3..M} (i_d-1) * max_len^(d-2)
-    dp_state_idx_expr = :(i2)
-    for d in 3:M
-        p = d - 2
-        dp_state_idx_expr = :($dp_state_idx_expr + ($(i_sym(d)) - 1) * $(maxlen_pow_sym(p)))
-    end
-
-    # T_slice_idx = j_2 + Σ_{d=3..M} (j_d-1) * n^(d-2)
-    T_slice_idx_expr = :(j_2)
-    for d in 3:M
-        p = d - 2
-        T_slice_idx_expr = :($T_slice_idx_expr + ($(j_sym(d)) - 1) * $(n_pow_sym(p)))
-    end
-
-    # dp_state_idx_next = new_i2 + Σ_{d=3..M} (new_i_d-1) * max_len^(d-2)
-    dp_state_idx_next_expr = :(new_i2)
-    for d in 3:M
-        p = d - 2
-        dp_state_idx_next_expr = :($dp_state_idx_next_expr + ($(newi_sym(d)) - 1) * $(maxlen_pow_sym(p)))
-    end
-
-    # parity = parity_2 ⊻ parity_3 ⊻ ... ⊻ parity_M
-    parity_expr = :(parity_2)
-    for d in 3:M
-        parity_expr = :($parity_expr ⊻ $(par_sym(d)))
-    end
-
-    inner_i2_block = quote
-        for (i2, _) in enumerate(subset_mask_list)
-            complement_set_2 = complement_set_lists[i2]
-            insertion_idx_list_2 = insertion_idx_lists[i2]
-
-            dp_state_idx = @fastmath $dp_state_idx_expr
-            dp_val = dp_k[dp_state_idx]
-
-            for (pos_2, j_2) in enumerate(complement_set_2)
-                new_i2 = insertion_idx_list_2[pos_2]
-                parity_2 = pos_parity(pos_2)
-
-                T_slice_idx = @fastmath $T_slice_idx_expr
-                dp_state_idx_next = @fastmath $dp_state_idx_next_expr
-
-                parity = $parity_expr
-                dp_val_next = @fastmath T_slice[T_slice_idx] * dp_val
-
-                if iszero(parity)
-                    dp_k_next[dp_state_idx_next] += dp_val_next
-                else
-                    dp_k_next[dp_state_idx_next] -= dp_val_next
-                end
-            end
-        end
-    end
-
-    function wrap_dim(d::Int, inner::Expr)
-        i_d = i_sym(d)
-        pos_d = pos_sym(d)
-        j_d = j_sym(d)
-        new_i_d = newi_sym(d)
-        parity_d = par_sym(d)
-        comp_d = comp_sym(d)
-        ins_d = ins_sym(d)
-
-        return quote
-            for ($i_d, _) in enumerate(subset_mask_list)
-                $comp_d = complement_set_lists[$i_d]
-                $ins_d = insertion_idx_lists[$i_d]
-                for ($pos_d, $j_d) in enumerate($comp_d)
-                    $new_i_d = $ins_d[$pos_d]
-                    $parity_d = pos_parity($pos_d)
-                    $inner
-                end
-            end
-        end
-    end
-
-    loops_block = inner_i2_block
-    for d in M:-1:3
-        loops_block = wrap_dim(d, loops_block)
-    end
-
-    # fusion_tensor[k, :, :, ..., :] with (M-1) colons; expand at generation time (no runtime generator)
-    slice_ref = Expr(:ref, :fusion_tensor, :k, (:(Colon()) for _ in 1:n_partons)...)
-
-    return quote
-        n = hd.order
-        n_partons = $(n_partons)
-
-        # ---- IMPORTANT: avoid generator expression here (purity requirement) ----
-        max_len = 0
-        @inbounds for dp_data in hd.dp_data_list
-            l = length(dp_data.subset_mask_list)
-            if l > max_len
-                max_len = l
-            end
-        end
-
-        $(pow_stmts...)
-
-        # NOTE: `ones` writes the whole array; `zeros` + set [1]=one(T) is faster.
-        dp_k = zeros(T, max_len^n_partons)
-        dp_k_next = similar(dp_k)
-        @inbounds dp_k[1] = one(T)
-
-        T_slice = zeros(T, n^n_partons)
-
-        @inbounds for k in 1:n
-            dp_data = hd.dp_data_list[k]
-            dp_data_next = hd.dp_data_list[k+1]  # keep your style consistency
-
-            subset_mask_list = dp_data.subset_mask_list
-            complement_set_lists = dp_data.subset_mask_complement_set_list
-            insertion_idx_lists = dp_data.subset_mask_next_insertion_list
-
-            fill!(dp_k_next, zero(T))
-            copyto!(T_slice, $slice_ref)
-
-            $loops_block
-
-            (dp_k, dp_k_next) = (dp_k_next, dp_k)
-        end
-
-        (first(dp_k), backward_res)
-    end
-end
-
-
-
-
-
-
 "fast allocation of zeroed array via `calloc` (from C library); slightly faster than julia's `zeros`"
 function zeros_via_calloc(::Type{T}, dims::Integer...)::Array{T} where T
     ptr = Ptr{T}(Base.Libc.calloc(prod(dims), sizeof(T)))
     return unsafe_wrap(Array{T}, ptr, dims; own=true)
 end
-
 
 
 
@@ -886,286 +716,585 @@ function compute_hyperdet_pinned(hd::HyperDet{T,M}; forward_evaluation_only::Boo
     return (forward_res, backward_res)
 end
 
-"compute hyperdeterminant under forward sweep of DAG"
-function compute_hyperdet_under_forward_sweep_of_DAG!(hd::HyperDet{T,M};
+
+
+
+"Generated forward sweep for generic M ≥ 3 (fills dp_table_list and T_slice_list)."
+@generated function _compute_hyperdet_under_forward_sweep_of_DAG_generic!(
+    hd::HyperDet{T,M};
     dp_table_list::Vector{Vector{T}},
     adj_dp_table_list::Vector{Vector{T}},
     T_slice_list::Vector{Vector{T}},
     adj_T_slice_list::Vector{Vector{T}}
 )::T where {T,M}
-    fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
-    n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
-    parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
-    max_len = maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list) # max size of subset mask list among all levels
+    M >= 3 || error("M must be ≥ 3")
+
+    n_partons = M - 1
+
+    # ---- symbol helpers ----
+    i_sym(d) = Symbol("i$(d)")
+    pos_sym(d) = Symbol("pos_$(d)")
+    j_sym(d) = Symbol("j_$(d)")
+    new_i_sym(d) = Symbol("new_i$(d)")
+    parity_sym(d) = Symbol("parity_$(d)")
+
+    complement_set_sym(d) = Symbol("complement_set_$(d)")
+    insertion_idx_list_sym(d) = Symbol("insertion_idx_list_$(d)")
+
+    # dp_state_idx = i2 + (i3-1)*max_len + (i4-1)*max_len^2 + ...
+    dp_state_idx_expr = :(i2)
+    for d in 3:M
+        dp_state_idx_expr = :($dp_state_idx_expr + ($(i_sym(d)) - 1) * max_len^($(d - 2)))
+    end
+
+    # dp_state_idx_next = new_i2 + (new_i3-1)*max_len + (new_i4-1)*max_len^2 + ...
+    dp_state_idx_next_expr = :(new_i2)
+    for d in 3:M
+        dp_state_idx_next_expr = :($dp_state_idx_next_expr + ($(new_i_sym(d)) - 1) * max_len^($(d - 2)))
+    end
+
+    # T_slice_idx = j_2 + (j_3-1)*n_filled + (j_4-1)*n_filled^2 + ...
+    T_slice_idx_expr = :(j_2)
+    for d in 3:M
+        T_slice_idx_expr = :($T_slice_idx_expr + ($(j_sym(d)) - 1) * n_filled^($(d - 2)))
+    end
+
+    # parity = parity_2 ⊻ parity_3 ⊻ ... ⊻ parity_M
+    parity_expr = :(parity_2)
+    for d in 3:M
+        parity_expr = :($parity_expr ⊻ $(parity_sym(d)))
+    end
+
+    # view expression: fusion_tensor[k, :, :, ..., :]
+    slice_view = Expr(:call, :view, :fusion_tensor, :k, (:(Colon()) for _ in 1:n_partons)...)
+
+    # -------------------------
+    # innermost i2 block (matches your M=3,4 hand-writing)
+    # -------------------------
+    inner_i2_block = quote
+        for (i2, _) in enumerate(subset_mask_list)
+            complement_set_2 = complement_set_lists[i2]
+            insertion_idx_list_2 = insertion_idx_lists[i2]
+
+            dp_state_idx = @fastmath $dp_state_idx_expr
+            dp_val = dp_table_list[k][dp_state_idx]
+
+            for (pos_2, j_2) in enumerate(complement_set_2)
+                new_i2 = insertion_idx_list_2[pos_2]
+                parity_2 = pos_parity(pos_2)
+
+                T_slice_idx = @fastmath $T_slice_idx_expr
+                dp_val_next = @fastmath T_slice_list[k][T_slice_idx] * dp_val
+                dp_state_idx_next = @fastmath $dp_state_idx_next_expr
+
+                if iszero($parity_expr)
+                    dp_table_list[k+1][dp_state_idx_next] += dp_val_next
+                else
+                    dp_table_list[k+1][dp_state_idx_next] -= dp_val_next
+                end
+            end
+        end
+    end
+
+    # -------------------------
+    # wrap dimensions d = 3..M as outer loops in the SAME order as your hand-writing:
+    # for (iM) for (pos_M,j_M) ... for (i3) for (pos_3,j_3) for (i2) for (pos_2,j_2)
+    # -------------------------
+    function wrap_dim(d::Int, inner::Expr)
+        i_d = i_sym(d)
+        pos_d = pos_sym(d)
+        j_d = j_sym(d)
+        new_i_d = new_i_sym(d)
+        parity_d = parity_sym(d)
+
+        comp_d = complement_set_sym(d)
+        ins_d = insertion_idx_list_sym(d)
+
+        return quote
+            for ($i_d, _) in enumerate(subset_mask_list)
+                $comp_d = complement_set_lists[$i_d]
+                $ins_d = insertion_idx_lists[$i_d]
+                for ($pos_d, $j_d) in enumerate($comp_d)
+                    $new_i_d = $ins_d[$pos_d]
+                    $parity_d = pos_parity($pos_d)
+                    $inner
+                end
+            end
+        end
+    end
+
+    loops_block = inner_i2_block
+    for d in M:-1:3
+        loops_block = wrap_dim(d, loops_block)
+    end
+
+    return quote
+        fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+        n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
+        parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+
+        max_len = 0
+        @inbounds for dp_data in hd.dp_data_list
+            l = length(dp_data.subset_mask_list)
+            if l > max_len
+                max_len = l
+            end
+        end # NEVER use `maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list)` here: it is NOT pure!
+
+        @inbounds for k in 1:n_filled
+            dp_data = hd.dp_data_list[k]
+            subset_mask_list = dp_data.subset_mask_list
+            complement_set_lists = dp_data.subset_mask_complement_set_list
+            insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+
+            copyto!(T_slice_list[k], $slice_view)
+            # fill!(dp_table_list[k+1], zero(T)) # clear the next DP table to be filled (although it is already zeroed, but just to be safe here)
+
+            $loops_block
+        end
+
+        first(dp_table_list[end])
+    end
+end
+
+
+
+"compute hyperdeterminant under forward sweep of DAG"
+function compute_hyperdet_under_forward_sweep_of_DAG!(
+    hd::HyperDet{T,M};
+    dp_table_list::Vector{Vector{T}},
+    adj_dp_table_list::Vector{Vector{T}},
+    T_slice_list::Vector{Vector{T}},
+    adj_T_slice_list::Vector{Vector{T}}
+)::T where {T,M}
+    # fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+    # n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
+    # parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+    # max_len = maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list) # max size of subset mask list among all levels
 
     forward_res::T = MLStyle.@match M begin
         1 => first(hd.fusion_tensor) # trivial case when fusion tensor only have one single physical dimension
         2 => det(hd.fusion_tensor)  # matrix determinant for 2D tensor
-        3 => begin
-            @inbounds for k in 1:n_filled
-                dp_data = hd.dp_data_list[k] # current DP data at level-k
-                subset_mask_list = dp_data.subset_mask_list
-                complement_set_lists = dp_data.subset_mask_complement_set_list
-                insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+        # 3 => begin
+        #     @inbounds for k in 1:n_filled
+        #         dp_data = hd.dp_data_list[k] # current DP data at level-k
+        #         subset_mask_list = dp_data.subset_mask_list
+        #         complement_set_lists = dp_data.subset_mask_complement_set_list
+        #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-                copyto!(T_slice_list[k], fusion_tensor[k, (Colon() for _ in 1:parton_species)...]) # extract the k-th slice along the anchored dimension, and directly copy to the preallocated flattened vector `T_slice`. This is doable although `fusion_tensor` is an array while `T_slice` is a vector, as we are copying a contiguous memory block
+        #         copyto!(T_slice_list[k], fusion_tensor[k, (Colon() for _ in 1:parton_species)...]) # extract the k-th slice along the anchored dimension, and directly copy to the preallocated flattened vector `T_slice`. This is doable although `fusion_tensor` is an array while `T_slice` is a vector, as we are copying a contiguous memory block
 
-                for (i3, _) in enumerate(subset_mask_list)
-                    complement_set_3 = complement_set_lists[i3]
-                    insertion_idx_list_3 = insertion_idx_lists[i3]
-                    for (pos_3, j_3) in enumerate(complement_set_3)
-                        new_i3 = insertion_idx_list_3[pos_3]
-                        parity_3 = pos_parity(pos_3)
+        #         for (i3, _) in enumerate(subset_mask_list)
+        #             complement_set_3 = complement_set_lists[i3]
+        #             insertion_idx_list_3 = insertion_idx_lists[i3]
+        #             for (pos_3, j_3) in enumerate(complement_set_3)
+        #                 new_i3 = insertion_idx_list_3[pos_3]
+        #                 parity_3 = pos_parity(pos_3)
 
-                        for (i2, _) in enumerate(subset_mask_list)
-                            complement_set_2 = complement_set_lists[i2]
-                            insertion_idx_list_2 = insertion_idx_lists[i2]
+        #                 for (i2, _) in enumerate(subset_mask_list)
+        #                     complement_set_2 = complement_set_lists[i2]
+        #                     insertion_idx_list_2 = insertion_idx_lists[i2]
 
-                            dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
-                            # dp_val = dp_table[dp_state_idx]
-                            dp_val = dp_table_list[k][dp_state_idx] # node value at level-k (already built and stored)
+        #                     dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
+        #                     # dp_val = dp_table[dp_state_idx]
+        #                     dp_val = dp_table_list[k][dp_state_idx] # node value at level-k (already built and stored)
 
-                            for (pos_2, j_2) in enumerate(complement_set_2)
-                                new_i2 = insertion_idx_list_2[pos_2]
-                                parity_2 = pos_parity(pos_2)
+        #                     for (pos_2, j_2) in enumerate(complement_set_2)
+        #                         new_i2 = insertion_idx_list_2[pos_2]
+        #                         parity_2 = pos_parity(pos_2)
 
-                                T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled # linear index for DP transition
-                                dp_val_next = @fastmath T_slice_list[k][T_slice_idx] * dp_val # Never use `dp_val_next = @fastmath fusion_tensor[fusion_tensor_idx] * dp_val`. It will somehow allocate huge amount of memory here!
+        #                         T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled # linear index for DP transition
+        #                         dp_val_next = @fastmath T_slice_list[k][T_slice_idx] * dp_val # Never use `dp_val_next = @fastmath fusion_tensor[fusion_tensor_idx] * dp_val`. It will somehow allocate huge amount of memory here!
 
-                                dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len # linear index for DP state at level-(k+1)
-                                if iszero(parity_2 ⊻ parity_3)
-                                    dp_table_list[k+1][dp_state_idx_next] += dp_val_next
-                                else
-                                    dp_table_list[k+1][dp_state_idx_next] -= dp_val_next
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            first(dp_table_list[end]) # extract final hyperdeterminant result
-        end
-        4 => begin
-            @inbounds for k in 1:n_filled
-                dp_data = hd.dp_data_list[k] # current DP data at level-k
-                subset_mask_list = dp_data.subset_mask_list
-                complement_set_lists = dp_data.subset_mask_complement_set_list
-                insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+        #                         dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len # linear index for DP state at level-(k+1)
+        #                         if iszero(parity_2 ⊻ parity_3)
+        #                             dp_table_list[k+1][dp_state_idx_next] += dp_val_next
+        #                         else
+        #                             dp_table_list[k+1][dp_state_idx_next] -= dp_val_next
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #     end
+        #     first(dp_table_list[end]) # extract final hyperdeterminant result
+        # end
+        # 4 => begin
+        #     @inbounds for k in 1:n_filled
+        #         dp_data = hd.dp_data_list[k] # current DP data at level-k
+        #         subset_mask_list = dp_data.subset_mask_list
+        #         complement_set_lists = dp_data.subset_mask_complement_set_list
+        #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-                copyto!(T_slice_list[k], fusion_tensor[k, (Colon() for _ in 1:parton_species)...]) # extract the k-th slice along the anchored dimension, and directly copy to the preallocated flattened vector `T_slice`. This is doable although `fusion_tensor` is an array while `T_slice` is a vector, as we are copying a contiguous memory block
+        #         copyto!(T_slice_list[k], fusion_tensor[k, (Colon() for _ in 1:parton_species)...]) # extract the k-th slice along the anchored dimension, and directly copy to the preallocated flattened vector `T_slice`. This is doable although `fusion_tensor` is an array while `T_slice` is a vector, as we are copying a contiguous memory block
 
-                for (i4, _) in enumerate(subset_mask_list)
-                    complement_set_4 = complement_set_lists[i4]
-                    insertion_idx_list_4 = insertion_idx_lists[i4]
-                    for (pos_4, j_4) in enumerate(complement_set_4)
-                        new_i4 = insertion_idx_list_4[pos_4]
-                        parity_4 = pos_parity(pos_4)
+        #         for (i4, _) in enumerate(subset_mask_list)
+        #             complement_set_4 = complement_set_lists[i4]
+        #             insertion_idx_list_4 = insertion_idx_lists[i4]
+        #             for (pos_4, j_4) in enumerate(complement_set_4)
+        #                 new_i4 = insertion_idx_list_4[pos_4]
+        #                 parity_4 = pos_parity(pos_4)
 
-                        for (i3, _) in enumerate(subset_mask_list)
-                            complement_set_3 = complement_set_lists[i3]
-                            insertion_idx_list_3 = insertion_idx_lists[i3]
-                            for (pos_3, j_3) in enumerate(complement_set_3)
-                                new_i3 = insertion_idx_list_3[pos_3]
-                                parity_3 = pos_parity(pos_3)
+        #                 for (i3, _) in enumerate(subset_mask_list)
+        #                     complement_set_3 = complement_set_lists[i3]
+        #                     insertion_idx_list_3 = insertion_idx_lists[i3]
+        #                     for (pos_3, j_3) in enumerate(complement_set_3)
+        #                         new_i3 = insertion_idx_list_3[pos_3]
+        #                         parity_3 = pos_parity(pos_3)
 
-                                for (i2, _) in enumerate(subset_mask_list)
-                                    complement_set_2 = complement_set_lists[i2]
-                                    insertion_idx_list_2 = insertion_idx_lists[i2]
+        #                         for (i2, _) in enumerate(subset_mask_list)
+        #                             complement_set_2 = complement_set_lists[i2]
+        #                             insertion_idx_list_2 = insertion_idx_lists[i2]
 
-                                    dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
-                                    # dp_val = dp_table[dp_state_idx]
-                                    dp_val = dp_table_list[k][dp_state_idx] # node value at level-k (already built and stored)
+        #                             dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
+        #                             # dp_val = dp_table[dp_state_idx]
+        #                             dp_val = dp_table_list[k][dp_state_idx] # node value at level-k (already built and stored)
 
-                                    for (pos_2, j_2) in enumerate(complement_set_2)
-                                        new_i2 = insertion_idx_list_2[pos_2]
-                                        parity_2 = pos_parity(pos_2)
+        #                             for (pos_2, j_2) in enumerate(complement_set_2)
+        #                                 new_i2 = insertion_idx_list_2[pos_2]
+        #                                 parity_2 = pos_parity(pos_2)
 
-                                        T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled + (j_4 - 1) * n_filled^2 # linear index for DP transition
-                                        dp_val_next = @fastmath T_slice_list[k][T_slice_idx] * dp_val # Never use `dp_val_next = @fastmath fusion_tensor[fusion_tensor_idx] * dp_val`. It will somehow allocate huge amount of memory here!
+        #                                 T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled + (j_4 - 1) * n_filled^2 # linear index for DP transition
+        #                                 dp_val_next = @fastmath T_slice_list[k][T_slice_idx] * dp_val # Never use `dp_val_next = @fastmath fusion_tensor[fusion_tensor_idx] * dp_val`. It will somehow allocate huge amount of memory here!
 
-                                        dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len + (new_i4 - 1) * max_len^2 # linear index for DP state at level-(k+1)
-                                        if iszero(parity_2 ⊻ parity_3 ⊻ parity_4)
-                                            dp_table_list[k+1][dp_state_idx_next] += dp_val_next
-                                        else
-                                            dp_table_list[k+1][dp_state_idx_next] -= dp_val_next
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            first(dp_table_list[end]) # extract final hyperdeterminant result
-        end
-        _ => zeros(T) # placeholder for generic M≥3 case
+        #                                 dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len + (new_i4 - 1) * max_len^2 # linear index for DP state at level-(k+1)
+        #                                 if iszero(parity_2 ⊻ parity_3 ⊻ parity_4)
+        #                                     dp_table_list[k+1][dp_state_idx_next] += dp_val_next
+        #                                 else
+        #                                     dp_table_list[k+1][dp_state_idx_next] -= dp_val_next
+        #                                 end
+        #                             end
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #     end
+        #     first(dp_table_list[end]) # extract final hyperdeterminant result
+        # end
+        _ => _compute_hyperdet_under_forward_sweep_of_DAG_generic!(
+            hd;
+            dp_table_list=dp_table_list,
+            adj_dp_table_list=adj_dp_table_list,
+            T_slice_list=T_slice_list,
+            adj_T_slice_list=adj_T_slice_list
+        )
     end
 
     return forward_res
 end
 
-"compute the gradient of hyperdeterminant under backward sweep of DAG"
-function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(hd::HyperDet{T,M};
+
+
+
+"Generated backward sweep for generic M ≥ 3 (fills adj_dp_table_list and adj_T_slice_list)."
+@generated function _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(
+    hd::HyperDet{T,M};
     dp_table_list::Vector{Vector{T}},
     adj_dp_table_list::Vector{Vector{T}},
     T_slice_list::Vector{Vector{T}},
     adj_T_slice_list::Vector{Vector{T}}
 )::Vector{Vector{T}} where {T,M}
-    fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+    M >= 2 || error("M must be ≥ 2")
+
+    i_sym(d) = Symbol("i$(d)")
+    pos_sym(d) = Symbol("pos_$(d)")
+    j_sym(d) = Symbol("j_$(d)")
+    new_i_sym(d) = Symbol("new_i$(d)")
+    parity_sym(d) = Symbol("parity_$(d)")
+
+    complement_set_sym(d) = Symbol("complement_set_$(d)")
+    insertion_idx_list_sym(d) = Symbol("insertion_idx_list_$(d)")
+
+    # dp_state_idx = i2 + (i3-1)*max_len + (i4-1)*max_len^2 + ...
+    dp_state_idx_expr = :(i2)
+    for d in 3:M
+        dp_state_idx_expr = :($dp_state_idx_expr + ($(i_sym(d)) - 1) * max_len^($(d - 2)))
+    end
+
+    # dp_state_idx_next = new_i2 + (new_i3-1)*max_len + (new_i4-1)*max_len^2 + ...
+    dp_state_idx_next_expr = :(new_i2)
+    for d in 3:M
+        dp_state_idx_next_expr = :($dp_state_idx_next_expr + ($(new_i_sym(d)) - 1) * max_len^($(d - 2)))
+    end
+
+    # T_slice_idx = j_2 + (j_3-1)*n_filled + (j_4-1)*n_filled^2 + ...
+    T_slice_idx_expr = :(j_2)
+    for d in 3:M
+        T_slice_idx_expr = :($T_slice_idx_expr + ($(j_sym(d)) - 1) * n_filled^($(d - 2)))
+    end
+
+    # parity = parity_2 ⊻ parity_3 ⊻ ... ⊻ parity_M
+    parity_expr = :(parity_2)
+    for d in 3:M
+        parity_expr = :($parity_expr ⊻ $(parity_sym(d)))
+    end
+
+    # innermost i2 block (mirrors your M=3/M=4 backward logic)
+    inner_i2_block = quote
+        for (i2, _) in enumerate(subset_mask_list)
+            complement_set_2 = complement_set_lists[i2]
+            insertion_idx_list_2 = insertion_idx_lists[i2]
+
+            dp_state_idx = @fastmath $dp_state_idx_expr
+            dp_val = dp_table[dp_state_idx]
+
+            for (pos_2, j_2) in enumerate(complement_set_2)
+                new_i2 = insertion_idx_list_2[pos_2]
+                parity_2 = pos_parity(pos_2)
+
+                dp_state_idx_next = @fastmath $dp_state_idx_next_expr
+                adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
+
+                T_slice_idx = @fastmath $T_slice_idx_expr
+                adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
+                adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
+
+                if iszero($parity_expr)
+                    adj_dp_table_list[k][dp_state_idx] += adj_dp_val
+                    adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
+                else
+                    adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
+                    adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
+                end
+            end
+        end
+    end
+
+    function wrap_dim(d::Int, inner::Expr)
+        i_d = i_sym(d)
+        pos_d = pos_sym(d)
+        j_d = j_sym(d)
+        new_i_d = new_i_sym(d)
+        parity_d = parity_sym(d)
+
+        comp_d = complement_set_sym(d)
+        ins_d = insertion_idx_list_sym(d)
+
+        return quote
+            for ($i_d, _) in enumerate(subset_mask_list)
+                $comp_d = complement_set_lists[$i_d]
+                $ins_d = insertion_idx_lists[$i_d]
+                for ($pos_d, $j_d) in enumerate($comp_d)
+                    $new_i_d = $ins_d[$pos_d]
+                    $parity_d = pos_parity($pos_d)
+                    $inner
+                end
+            end
+        end
+    end
+
+    loops_block = inner_i2_block
+    for d in M:-1:3
+        loops_block = wrap_dim(d, loops_block)
+    end
+
+    return quote
+        fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+        n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
+        parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+
+        max_len = 0
+        @inbounds for dp_data in hd.dp_data_list
+            l = length(dp_data.subset_mask_list)
+            if l > max_len
+                max_len = l
+            end
+        end # NEVER use `maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list)` here: it is NOT pure!
+
+        @inbounds for k in n_filled:-1:1
+            dp_data = hd.dp_data_list[k]
+            subset_mask_list = dp_data.subset_mask_list
+            complement_set_lists = dp_data.subset_mask_complement_set_list
+            insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+
+            dp_table = dp_table_list[k]
+            T_slice = T_slice_list[k]
+
+            # clear adjoint buffers to be filled (although they are already zeroed, but just to be safe here)
+            # fill!(adj_dp_table_list[k], zero(T))
+            # fill!(adj_T_slice_list[k], zero(T))
+
+            $loops_block
+        end
+
+        adj_T_slice_list
+    end
+end
+
+
+
+
+
+"compute the gradient of hyperdeterminant under backward sweep of DAG"
+function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
+    hd::HyperDet{T,M};
+    dp_table_list::Vector{Vector{T}},
+    adj_dp_table_list::Vector{Vector{T}},
+    T_slice_list::Vector{Vector{T}},
+    adj_T_slice_list::Vector{Vector{T}}
+)::Vector{Vector{T}} where {T,M}
+    # fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
     n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
-    parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
-    max_len = maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list) # max size of subset mask list among all levels
+    # parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+    # max_len = maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list) # max size of subset mask list among all levels
 
     backward_res::Vector{Vector{T}} = MLStyle.@match M begin
         1 => [[one(T)] for _ in 1:n_filled] # trivial case when fusion tensor only have one single physical dimension
-        2 => begin
-            @inbounds for k in n_filled:-1:1
-                dp_data = hd.dp_data_list[k]
-                subset_mask_list = dp_data.subset_mask_list
-                complement_set_lists = dp_data.subset_mask_complement_set_list
-                insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+        # 2 => begin
+        #     @inbounds for k in n_filled:-1:1
+        #         dp_data = hd.dp_data_list[k]
+        #         subset_mask_list = dp_data.subset_mask_list
+        #         complement_set_lists = dp_data.subset_mask_complement_set_list
+        #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-                dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
-                T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
+        #         dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
+        #         T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
 
-                for (i2, _) in enumerate(subset_mask_list)
-                    complement_set_2 = complement_set_lists[i2]
-                    insertion_idx_list_2 = insertion_idx_lists[i2]
+        #         for (i2, _) in enumerate(subset_mask_list)
+        #             complement_set_2 = complement_set_lists[i2]
+        #             insertion_idx_list_2 = insertion_idx_lists[i2]
 
-                    dp_state_idx = i2 # linear index for DP state at level-k 
+        #             dp_state_idx = i2 # linear index for DP state at level-k 
 
-                    dp_val = dp_table[dp_state_idx] # node value at level-k 
-                    for (pos_2, j_2) in enumerate(complement_set_2)
-                        new_i2 = insertion_idx_list_2[pos_2]
-                        parity_2 = pos_parity(pos_2)
+        #             dp_val = dp_table[dp_state_idx] # node value at level-k 
+        #             for (pos_2, j_2) in enumerate(complement_set_2)
+        #                 new_i2 = insertion_idx_list_2[pos_2]
+        #                 parity_2 = pos_parity(pos_2)
 
-                        dp_state_idx_next = new_i2 # linear index for DP state at level-(k+1)
-                        adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
+        #                 dp_state_idx_next = new_i2 # linear index for DP state at level-(k+1)
+        #                 adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
 
-                        T_slice_idx = j_2 # linear index for DP transition
-                        adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
+        #                 T_slice_idx = j_2 # linear index for DP transition
+        #                 adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
 
-                        adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
-                        if iszero(parity_2 ⊻ parity_3)
-                            adj_dp_table_list[k][dp_state_idx] += adj_dp_val
-                            adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
-                        else
-                            adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
-                            adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
-                        end
-                    end
-                end
-            end
-            adj_T_slice_list # extract gradient slices
-        end
-        3 => begin
-            @inbounds for k in n_filled:-1:1
-                dp_data = hd.dp_data_list[k]
-                subset_mask_list = dp_data.subset_mask_list
-                complement_set_lists = dp_data.subset_mask_complement_set_list
-                insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+        #                 adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
+        #                 if iszero(parity_2)
+        #                     adj_dp_table_list[k][dp_state_idx] += adj_dp_val
+        #                     adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
+        #                 else
+        #                     adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
+        #                     adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
+        #                 end
+        #             end
+        #         end
+        #     end
+        #     adj_T_slice_list # extract gradient slices
+        # end
+        # 3 => begin
+        #     @inbounds for k in n_filled:-1:1
+        #         dp_data = hd.dp_data_list[k]
+        #         subset_mask_list = dp_data.subset_mask_list
+        #         complement_set_lists = dp_data.subset_mask_complement_set_list
+        #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-                dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
-                T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
+        #         dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
+        #         T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
 
-                for (i3, _) in enumerate(subset_mask_list)
-                    complement_set_3 = complement_set_lists[i3]
-                    insertion_idx_list_3 = insertion_idx_lists[i3]
-                    for (pos_3, j_3) in enumerate(complement_set_3)
-                        new_i3 = insertion_idx_list_3[pos_3]
-                        parity_3 = pos_parity(pos_3)
+        #         for (i3, _) in enumerate(subset_mask_list)
+        #             complement_set_3 = complement_set_lists[i3]
+        #             insertion_idx_list_3 = insertion_idx_lists[i3]
+        #             for (pos_3, j_3) in enumerate(complement_set_3)
+        #                 new_i3 = insertion_idx_list_3[pos_3]
+        #                 parity_3 = pos_parity(pos_3)
 
-                        for (i2, _) in enumerate(subset_mask_list)
-                            complement_set_2 = complement_set_lists[i2]
-                            insertion_idx_list_2 = insertion_idx_lists[i2]
+        #                 for (i2, _) in enumerate(subset_mask_list)
+        #                     complement_set_2 = complement_set_lists[i2]
+        #                     insertion_idx_list_2 = insertion_idx_lists[i2]
 
-                            dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
+        #                     dp_state_idx = @fastmath i2 + (i3 - 1) * max_len # linear index for DP state at level-k 
 
-                            dp_val = dp_table[dp_state_idx] # node value at level-k 
-                            for (pos_2, j_2) in enumerate(complement_set_2)
-                                new_i2 = insertion_idx_list_2[pos_2]
-                                parity_2 = pos_parity(pos_2)
+        #                     dp_val = dp_table[dp_state_idx] # node value at level-k 
+        #                     for (pos_2, j_2) in enumerate(complement_set_2)
+        #                         new_i2 = insertion_idx_list_2[pos_2]
+        #                         parity_2 = pos_parity(pos_2)
 
-                                dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len # linear index for DP state at level-(k+1)
-                                adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
+        #                         dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len # linear index for DP state at level-(k+1)
+        #                         adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
 
-                                T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled # linear index for DP transition
-                                adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
+        #                         T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled # linear index for DP transition
+        #                         adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
 
-                                adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
-                                if iszero(parity_2 ⊻ parity_3)
-                                    adj_dp_table_list[k][dp_state_idx] += adj_dp_val
-                                    adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
-                                else
-                                    adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
-                                    adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            adj_T_slice_list # extract gradient slices
-        end
-        4 => begin
-            @inbounds for k in n_filled:-1:1
-                dp_data = hd.dp_data_list[k]
-                subset_mask_list = dp_data.subset_mask_list
-                complement_set_lists = dp_data.subset_mask_complement_set_list
-                insertion_idx_lists = dp_data.subset_mask_next_insertion_list
+        #                         adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
+        #                         if iszero(parity_2 ⊻ parity_3)
+        #                             adj_dp_table_list[k][dp_state_idx] += adj_dp_val
+        #                             adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
+        #                         else
+        #                             adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
+        #                             adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #     end
+        #     adj_T_slice_list # extract gradient slices
+        # end
+        # 4 => begin
+        #     @inbounds for k in n_filled:-1:1
+        #         dp_data = hd.dp_data_list[k]
+        #         subset_mask_list = dp_data.subset_mask_list
+        #         complement_set_lists = dp_data.subset_mask_complement_set_list
+        #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-                dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
-                T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
+        #         dp_table = dp_table_list[k] # dp table at level k (already built during forward pass)
+        #         T_slice = T_slice_list[k] # in our convention `T_slice_list[k]` corresponds to the fusion tensor slice `T[k+1,j_2,...,j_M]` (already built during forward pass)
 
-                for (i4, _) in enumerate(subset_mask_list)
-                    complement_set_4 = complement_set_lists[i4]
-                    insertion_idx_list_4 = insertion_idx_lists[i4]
-                    for (pos_4, j_4) in enumerate(complement_set_4)
-                        new_i4 = insertion_idx_list_4[pos_4]
-                        parity_4 = pos_parity(pos_4)
+        #         for (i4, _) in enumerate(subset_mask_list)
+        #             complement_set_4 = complement_set_lists[i4]
+        #             insertion_idx_list_4 = insertion_idx_lists[i4]
+        #             for (pos_4, j_4) in enumerate(complement_set_4)
+        #                 new_i4 = insertion_idx_list_4[pos_4]
+        #                 parity_4 = pos_parity(pos_4)
 
-                        for (i3, _) in enumerate(subset_mask_list)
-                            complement_set_3 = complement_set_lists[i3]
-                            insertion_idx_list_3 = insertion_idx_lists[i3]
-                            for (pos_3, j_3) in enumerate(complement_set_3)
-                                new_i3 = insertion_idx_list_3[pos_3]
-                                parity_3 = pos_parity(pos_3)
+        #                 for (i3, _) in enumerate(subset_mask_list)
+        #                     complement_set_3 = complement_set_lists[i3]
+        #                     insertion_idx_list_3 = insertion_idx_lists[i3]
+        #                     for (pos_3, j_3) in enumerate(complement_set_3)
+        #                         new_i3 = insertion_idx_list_3[pos_3]
+        #                         parity_3 = pos_parity(pos_3)
 
-                                for (i2, _) in enumerate(subset_mask_list)
-                                    complement_set_2 = complement_set_lists[i2]
-                                    insertion_idx_list_2 = insertion_idx_lists[i2]
+        #                         for (i2, _) in enumerate(subset_mask_list)
+        #                             complement_set_2 = complement_set_lists[i2]
+        #                             insertion_idx_list_2 = insertion_idx_lists[i2]
 
-                                    dp_state_idx = @fastmath i2 + (i3 - 1) * max_len + (i4 - 1) * max_len^2 # linear index for DP state at level-k 
+        #                             dp_state_idx = @fastmath i2 + (i3 - 1) * max_len + (i4 - 1) * max_len^2 # linear index for DP state at level-k 
 
-                                    dp_val = dp_table[dp_state_idx] # node value at level-k 
-                                    for (pos_2, j_2) in enumerate(complement_set_2)
-                                        new_i2 = insertion_idx_list_2[pos_2]
-                                        parity_2 = pos_parity(pos_2)
+        #                             dp_val = dp_table[dp_state_idx] # node value at level-k 
+        #                             for (pos_2, j_2) in enumerate(complement_set_2)
+        #                                 new_i2 = insertion_idx_list_2[pos_2]
+        #                                 parity_2 = pos_parity(pos_2)
 
-                                        dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len + (new_i4 - 1) * max_len^2 # linear index for DP state at level-(k+1)
-                                        adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
+        #                                 dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len + (new_i4 - 1) * max_len^2 # linear index for DP state at level-(k+1)
+        #                                 adj_dp_val_next = adj_dp_table_list[k+1][dp_state_idx_next]
 
-                                        T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled + (j_4 - 1) * n_filled^2 # linear index for DP transition
-                                        adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
+        #                                 T_slice_idx = @fastmath j_2 + (j_3 - 1) * n_filled + (j_4 - 1) * n_filled^2 # linear index for DP transition
+        #                                 adj_dp_val = @fastmath T_slice[T_slice_idx] * adj_dp_val_next
 
-                                        adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
-                                        if iszero(parity_2 ⊻ parity_3 ⊻ parity_4)
-                                            adj_dp_table_list[k][dp_state_idx] += adj_dp_val
-                                            adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
-                                        else
-                                            adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
-                                            adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
-                                        end
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            adj_T_slice_list # extract gradient slices
-        end
-        _ => adj_T_slice_list # placeholder for generic M≥3 case
+        #                                 adj_T_slice_value = @fastmath dp_val * adj_dp_val_next
+        #                                 if iszero(parity_2 ⊻ parity_3 ⊻ parity_4)
+        #                                     adj_dp_table_list[k][dp_state_idx] += adj_dp_val
+        #                                     adj_T_slice_list[k][T_slice_idx] += adj_T_slice_value
+        #                                 else
+        #                                     adj_dp_table_list[k][dp_state_idx] -= adj_dp_val
+        #                                     adj_T_slice_list[k][T_slice_idx] -= adj_T_slice_value
+        #                                 end
+        #                             end
+        #                         end
+        #                     end
+        #                 end
+        #             end
+        #         end
+        #     end
+        #     adj_T_slice_list # extract gradient slices
+        # end
+        _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(
+            hd;
+            dp_table_list=dp_table_list,
+            adj_dp_table_list=adj_dp_table_list,
+            T_slice_list=T_slice_list,
+            adj_T_slice_list=adj_T_slice_list
+        )
     end
 
     return backward_res
@@ -1176,7 +1305,8 @@ function compute_hyperdet_and_gradient_with_DAG_data!(hd::HyperDet{T,M};
     dp_table_list::Vector{Vector{T}},
     adj_dp_table_list::Vector{Vector{T}},
     T_slice_list::Vector{Vector{T}},
-    adj_T_slice_list::Vector{Vector{T}}
+    adj_T_slice_list::Vector{Vector{T}},
+    forward_only::Bool=false
 )::Tuple{T,Vector{Vector{T}}} where {T,M}
     forward_res = compute_hyperdet_under_forward_sweep_of_DAG!(hd;
         dp_table_list=dp_table_list,
@@ -1185,19 +1315,25 @@ function compute_hyperdet_and_gradient_with_DAG_data!(hd::HyperDet{T,M};
         adj_T_slice_list=adj_T_slice_list
     )
 
-    backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(hd;
+    backward_res = forward_only ? Vector{Vector{T}}() : compute_hyperdet_gradient_under_backward_sweep_of_DAG!(hd;
         dp_table_list=dp_table_list,
         adj_dp_table_list=adj_dp_table_list,
         T_slice_list=T_slice_list,
         adj_T_slice_list=adj_T_slice_list
     )
+    # backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(hd;
+    #     dp_table_list=dp_table_list,
+    #     adj_dp_table_list=adj_dp_table_list,
+    #     T_slice_list=T_slice_list,
+    #     adj_T_slice_list=adj_T_slice_list
+    # )
 
     return (forward_res, backward_res)
 end
 
 
 "compute `(hyperdet_value, grad_tensor)`"
-function compute_hyperdet_and_gradient(hd::HyperDet{T,M}) where {T,M}
+function compute_hyperdet_and_gradient(hd::HyperDet{T,M}; forward_only::Bool=false) where {T,M}
     n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
     parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
 
@@ -1227,272 +1363,20 @@ function compute_hyperdet_and_gradient(hd::HyperDet{T,M}) where {T,M}
         dp_table_list=dp_table_list,
         adj_dp_table_list=adj_dp_table_list,
         T_slice_list=T_slice_list,
-        adj_T_slice_list=adj_T_slice_list
+        adj_T_slice_list=adj_T_slice_list,
+        forward_only=forward_only
     )
 
     return (forward_res, backward_res)
 end
 
 
-"""
-Compute (hyperdet_value, grad_tensor) for M=3 (3D fusion tensor),
-using a reverse-mode (adjoint) sweep of the DP DAG.
 
-- `grad_tensor` matches the original `hd.fusion_tensor` dimension order
-  (i.e. un-anchors back if `hd.anchored_dim != 1`).
-"""
-function compute_hyperdet_and_grad_3d(hd::HyperDet{T,3}) where {T}
-    n = hd.order
-    Tp = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim)
-
-    # DP metadata
-    max_len = maximum(length(dp_data.subset_mask_list) for dp_data in hd.dp_data_list)
-
-    # -------------------------
-    # Forward: store ALL levels
-    # -------------------------
-    # dp_levels[k+1] holds A^{(k)} flattened, size max_len^2 (padding unused entries = 0)
-    dp_levels = Vector{Vector{T}}(undef, n + 1)
-    dp_levels[1] = zeros(T, max_len^2)
-    @inbounds dp_levels[1][1] = one(T)
-
-    T_slice = zeros(T, n^2)  # flattened Tp[k, :, :], j2 fastest: idx = j2 + (j3-1)*n
-
-    @inbounds for k in 1:n
-        dp_data = hd.dp_data_list[k]       # level (k-1)
-        dp_data_next = hd.dp_data_list[k+1]  # level k (kept for style consistency; unused)
-
-        subset_mask_list = dp_data.subset_mask_list
-        complement_set_lists = dp_data.subset_mask_complement_set_list
-        insertion_idx_lists = dp_data.subset_mask_next_insertion_list
-
-        A_prev = dp_levels[k]
-        A_next = zeros(T, max_len^2)
-
-        copyto!(T_slice, Tp[k, :, :])
-
-        for (i3, _) in enumerate(subset_mask_list)
-            complement_set_3 = complement_set_lists[i3]
-            insertion_idx_list_3 = insertion_idx_lists[i3]
-            for (pos_3, j_3) in enumerate(complement_set_3)
-                new_i3 = insertion_idx_list_3[pos_3]
-                parity_3 = pos_parity(pos_3)
-
-                for (i2, _) in enumerate(subset_mask_list)
-                    complement_set_2 = complement_set_lists[i2]
-                    insertion_idx_list_2 = insertion_idx_lists[i2]
-
-                    dp_state_idx = @fastmath i2 + (i3 - 1) * max_len
-                    dp_val = A_prev[dp_state_idx]
-
-                    # small skip can help a bit for sparse early levels
-                    # (optional; keep if you like)
-                    if iszero(dp_val)
-                        continue
-                    end
-
-                    for (pos_2, j_2) in enumerate(complement_set_2)
-                        new_i2 = insertion_idx_list_2[pos_2]
-                        parity_2 = pos_parity(pos_2)
-
-                        T_slice_idx = @fastmath j_2 + (j_3 - 1) * n
-                        dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len
-
-                        parity = parity_2 ⊻ parity_3
-                        dp_val_next = @fastmath T_slice[T_slice_idx] * dp_val
-
-                        if iszero(parity)
-                            A_next[dp_state_idx_next] += dp_val_next
-                        else
-                            A_next[dp_state_idx_next] -= dp_val_next
-                        end
-                    end
-                end
-            end
-        end
-
-        dp_levels[k+1] = A_next
-    end
-
-    hyperdet_value = dp_levels[n+1][1]  # only one surviving entry at level n
-
-    # -------------------------
-    # Backward: adjoint node values
-    # -------------------------
-    grad_Tp = zeros(T, n, n, n)  # gradient in anchored coordinates
-
-    # ping-pong buffers for adjoint node values
-    adj_next = zeros(T, max_len^2)
-    @inbounds adj_next[1] = one(T)   # ∂H/∂A^{(n)} = 1 at the final node
-    adj_prev = similar(adj_next)
-
-    @inbounds for k in n:-1:1
-        dp_data = hd.dp_data_list[k]         # level (k-1)
-        dp_data_next = hd.dp_data_list[k+1]  # level k (kept for style consistency; unused)
-
-        subset_mask_list = dp_data.subset_mask_list
-        complement_set_lists = dp_data.subset_mask_complement_set_list
-        insertion_idx_lists = dp_data.subset_mask_next_insertion_list
-
-        fill!(adj_prev, zero(T))
-        copyto!(T_slice, Tp[k, :, :])
-
-        for (i3, _) in enumerate(subset_mask_list)
-            complement_set_3 = complement_set_lists[i3]
-            insertion_idx_list_3 = insertion_idx_lists[i3]
-            for (pos_3, j_3) in enumerate(complement_set_3)
-                new_i3 = insertion_idx_list_3[pos_3]
-                parity_3 = pos_parity(pos_3)
-
-                for (i2, _) in enumerate(subset_mask_list)
-                    complement_set_2 = complement_set_lists[i2]
-                    insertion_idx_list_2 = insertion_idx_lists[i2]
-
-                    dp_state_idx = @fastmath i2 + (i3 - 1) * max_len
-                    dp_val = dp_levels[k][dp_state_idx]
-
-                    # accumulate adjoint into a local register, write back once (to eliminating the readingout overhead deep inside the loop)
-                    adj_acc = adj_prev[dp_state_idx]
-
-                    for (pos_2, j_2) in enumerate(complement_set_2)
-                        new_i2 = insertion_idx_list_2[pos_2]
-                        parity_2 = pos_parity(pos_2)
-
-                        T_slice_idx = @fastmath j_2 + (j_3 - 1) * n
-                        dp_state_idx_next = @fastmath new_i2 + (new_i3 - 1) * max_len
-
-                        parity = parity_2 ⊻ parity_3
-
-                        transition_rate = T_slice[T_slice_idx]
-
-                        if iszero(parity)
-                            # grad wrt T[k,j2,j3]
-                            grad_Tp[k, j_2, j_3] += @fastmath dp_val * adj_next[dp_state_idx_next]
-                            # adjoint propagation
-                            adj_acc += @fastmath transition_rate * adj_next[dp_state_idx_next]
-                        else
-                            grad_Tp[k, j_2, j_3] -= @fastmath dp_val * adj_next[dp_state_idx_next]
-                            adj_acc -= @fastmath transition_rate * adj_next[dp_state_idx_next]
-                        end
-                    end
-
-                    adj_prev[dp_state_idx] = adj_acc
-                end
-            end
-        end
-
-        (adj_next, adj_prev) = (adj_prev, adj_next)
-    end
-
-    # ---------------------------------------
-    # Un-anchor gradient back to original dims
-    # ---------------------------------------
-    if hd.anchored_dim == 1
-        return (hyperdet_value, grad_Tp)
-    else
-        # perm = (anchored_dim, rest...)
-        anchored_dim = hd.anchored_dim
-        rest_dims = (d for d in 1:3 if d != anchored_dim)
-        perm = (anchored_dim, rest_dims...)
-        invp = invperm(collect(perm))
-
-        # return as a concrete Array in original dimension order
-        grad_orig = permutedims(grad_Tp, invp)
-        return (hyperdet_value, grad_orig)
-    end
+"add a method to directly compute hyperdet from the fusion tensor"
+function compute_hyperdet_and_gradient(fusion_tensor::Array{T,M}; anchored_dim::Int=1, forward_only::Bool=false) where {T,M}
+    return compute_hyperdet_and_gradient(HyperDet(fusion_tensor; anchored_dim=anchored_dim), forward_only=forward_only)
 end
 
-
-
-# """
-# Sanity check: compare analytical gradient (adjoint DP) against finite differences
-# for ALL entries of the fusion tensor, for M=3.
-
-# - If `eltype(T)` is Complex, also checks imaginary-direction derivatives.
-# """
-# function sanity_check_grad_3d(; n::Int=3,
-#     anchored_dim::Int=1,
-#     T_type::Type=Float64,
-#     h::Float64=1e-6,
-#     rtol::Float64=5e-5,
-#     atol::Float64=5e-6
-# )
-#     # test tensor
-#     if T_type == ComplexF64
-#         T = randn(ComplexF64, n, n, n)
-#     else
-#         T = randn(T_type, n, n, n)
-#     end
-
-#     hd = HyperDet(T; anchored_dim=anchored_dim)
-
-#     # analytical
-#     val, grad = compute_hyperdet_and_grad_3d(hd)
-
-#     # numeric (reuse your forward-only compute_hyperdet)
-#     max_abs_err = 0.0
-#     max_rel_err = 0.0
-#     worst_idx = nothing
-
-#     function forward_value(Tp)
-#         # use your existing forward-only routine
-#         return compute_hyperdet(HyperDet(Tp; anchored_dim=anchored_dim))[1]
-#     end
-
-#     for I in CartesianIndices(T)
-#         # ---- real-direction finite diff ----
-#         T_plus = copy(T)
-#         T_plus[I] += h
-#         T_minus = copy(T)
-#         T_minus[I] -= h
-
-#         v_plus = forward_value(T_plus)
-#         v_minus = forward_value(T_minus)
-
-#         fd = (v_plus - v_minus) / (2h)
-#         g = grad[I]
-
-#         abs_err = abs(fd - g)
-#         rel_err = abs_err / max(abs(fd), abs(g), 1e-12)
-
-#         if abs_err > max_abs_err
-#             max_abs_err = abs_err
-#             max_rel_err = rel_err
-#             worst_idx = I
-#         end
-
-#         if !(abs_err ≤ atol || rel_err ≤ rtol)
-#             error("Gradient check failed at index $I (real-direction).\n" *
-#                   "  fd = $fd\n  grad = $g\n  abs_err = $abs_err\n  rel_err = $rel_err\n")
-#         end
-
-#         # ---- imaginary-direction check for complex tensors ----
-#         if T_type == ComplexF64
-#             T_plus = copy(T)
-#             T_plus[I] += im * h
-#             T_minus = copy(T)
-#             T_minus[I] -= im * h
-
-#             v_plus = forward_value(T_plus)
-#             v_minus = forward_value(T_minus)
-
-#             fd_im = (v_plus - v_minus) / (2h)   # ≈ i * grad[I]
-#             target = im * g
-
-#             abs_err_im = abs(fd_im - target)
-#             rel_err_im = abs_err_im / max(abs(fd_im), abs(target), 1e-12)
-
-#             if !(abs_err_im ≤ atol || rel_err_im ≤ rtol)
-#                 error("Gradient check failed at index $I (imag-direction).\n" *
-#                       "  fd_im = $fd_im\n  i*grad = $target\n  abs_err = $abs_err_im\n  rel_err = $rel_err_im\n")
-#             end
-#         end
-#     end
-
-#     @show val
-#     @show max_abs_err max_rel_err worst_idx
-#     return true
-# end
 
 
 
@@ -1511,19 +1395,19 @@ function run_test(; run_bench::Bool=true)
         m = 3
         n = 2
         @show T = reshape(0:0.1:0.7, ntuple(_ -> n, m)) |> collect # test tensor
-        @show res = compute_hyperdet_and_grad_3d(HyperDet(T))
-        @show res = compute_hyperdet_and_gradient(HyperDet(T))
+        @show res = compute_hyperdet_and_gradient(HyperDet(T); forward_only=false)
         @assert res[1] ≈ -0.16
+        @assert res[2] == [[0.7, -0.5, -0.3, 0.1], [0.6, -0.4, -0.2, 0.0]] # sliced gradient. The full gradient tensor reads `[0.7 -0.5; 0.6 -0.4;;; -0.3 0.1; -0.2 0.0]`
     end
 
     if run_bench
-        m = 3
-        n = 12
+        m = 4
+        n = 9
         T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
 
         hd = HyperDet(T)
 
-        @time compute_hyperdet_and_gradient(hd)
+        @time res = compute_hyperdet_and_gradient(hd; forward_only=true)
     end
 
     # begin
