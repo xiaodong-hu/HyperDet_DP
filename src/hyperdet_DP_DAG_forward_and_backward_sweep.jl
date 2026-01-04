@@ -1,7 +1,6 @@
 module Anchored_HyperDeterminant
 
-using LinearAlgebra, StaticArrays
-using SparseArrays
+using LinearAlgebra
 using Combinatorics
 using MLStyle
 using BenchmarkTools
