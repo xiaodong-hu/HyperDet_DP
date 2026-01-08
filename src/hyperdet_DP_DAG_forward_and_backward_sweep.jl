@@ -965,7 +965,9 @@ function run_test(; run_bench::Bool=true)
     if run_bench
         m = 4
         n = 9
-        T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
+        # T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
+
+        T = randn(ComplexF64, ntuple(_ -> n, m)) # random test tensor
 
         ft = Fusion_Tensor(T)
 
