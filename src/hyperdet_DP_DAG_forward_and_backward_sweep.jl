@@ -6,13 +6,81 @@ using MLStyle
 using BenchmarkTools
 
 
-export HyperDet_DP_Data, HyperDet, DP_DAG_Data
-export compute_hyperdet_and_gradient, compute_hyperdet_under_forward_sweep_of_DAG!, compute_hyperdet_gradient_under_backward_sweep_of_DAG!
+export HyperDet_DP_Data, Fusion_Tensor, DP_DAG_Data
+export compute_hyperdet_and_gradient, compute_hyperdet_under_forward_sweep_of_DAG!, compute_hyperdet_gradient_under_backward_sweep_of_DAG!, update_hyperdet_fusion_tensor!
+
+
+
+
+"""
+Struct `Fusion_Tensor{T,M}` to Wrap the Fusion Tensor and Its Metadata
+---
+for the anchored hyperdeterminant computation. Here `T` is the element type, and `M` is ndim of the fusion tensor: **one for physical particle and the rest `(M-1)` for parton species**.
+- Fields:
+    - `order::Int`: tensor size for each dimension
+    - `anchored_dim::Int`: default to be the first dimension
+    - `fusion_tensor::AbstractArray{T,M}`: fusion tensor 
+"""
+struct Fusion_Tensor{T,M}
+    order::Int # tensor size for each dimension
+    anchored_dim::Int # default to be the first dimension
+
+    fusion_tensor::AbstractArray{T,M}
+end
+
+"""
+_Zero-Cost_ Constructor for `Fusion_Tensor{T,M}` from a _Cubic_ `fusion_tensor`
+---
+with specified `anchored_dim` (default to be `1`). 
+
+Note: it is **zero-costing** since we only hold a _reference_ to the `fusion_tensor` without copying.
+"""
+function Fusion_Tensor(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
+    order = size(fusion_tensor, 1)
+    @assert all(size(fusion_tensor) .== order) "Check Input! `fusion_tensor` must be cubic!"
+
+    return Fusion_Tensor{T,M}(order, anchored_dim, fusion_tensor)
+end
+
+
+"Helper method to set the anchored dimension `anchored_dim=1` by permuting the fusion tensor (as a _zero-copy view_). We need this prepocessing for unified implementation of the DP algorithm."
+function anchored_first_dimension!(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
+    if anchored_dim == 1
+        return fusion_tensor
+    else
+        @assert 1 <= anchored_dim <= M "Check Input! `anchored_dim` must be within `1:M`."
+        rest_dims = [d for d in 1:M if d != anchored_dim]
+        perm = (anchored_dim, rest_dims...)
+
+        fusion_tensor_tmp = copy(fusion_tensor) # create a copy to avoid modifying the original tensor
+
+        return permutedims!(fusion_tensor, fusion_tensor_tmp, perm) # PermutedDimsArray(fusion_tensor, perm) # zero-copy view of the permuted tensor
+    end
+end
+
+
+"get bitwise parity of position `pos` (for 1-based indexing)"
+@inline pos_parity(pos::Int) = (pos - 1) & 1
+
+
+
 
 
 "Type Alias for Subset Mask"
 const Mask = UInt
 
+"""
+Struct `HyperDet_DP_Data` at One DP Level `k = {0,1,...,n}`
+---
+for the dynamic programming (DP) algorithm to compute the hyperdeterminant.
+- Fields:
+    - `order::Int`: tensor size for each dimension
+    - `level::Int`: current DP level `k`
+    - `subset_mask_list::Vector{Mask}`: list of all `subset_mask` at this level (size `2^Order`, the number of subsets of `[Order]`)
+    - `subset_mask_idx_list::Vector{Int}`: list of index for each `subset_mask` (size `2^Order`)
+    - `subset_mask_complement_set_list::Vector{Vector{Int}}`: list of the complement set for each `subset_mask`
+    - `subset_mask_next_insertion_list::Vector{Vector{Int}}`: list of next insertion index for each `subset_mask`
+"""
 struct HyperDet_DP_Data
     order::Int # tensor size for each dimension
     level::Int
@@ -48,7 +116,7 @@ end
 
 
 function _build_subset_mask_idx_list(mask_list::Vector{Mask}, n::Int)::Vector{Int}
-    mask_idx_list = fill(0, 1 << n)# initialize `2^n` size list
+    mask_idx_list = fill(0, 1 << n) # initialize `2^n` size list
     @inbounds for (i, m) in enumerate(mask_list)
         mask_idx_list[Int(m)+1] = i # for 1-based indexing, we need to add 1
     end
@@ -128,54 +196,6 @@ function build_hyperdet_dp_data_list(n::Int)::Vector{HyperDet_DP_Data}
 end
 
 
-"""
-Struct `HyperDet{T,M}` for Anchored Hyperdeterminant
----
-Here `T` is the element type, and `M` is ndim of the fusion tensor: **one for physical particle and the rest `(M-1)` for parton species**.
-- Fields:
-    - `order::Int`: tensor size for each dimension
-    - `anchored_dim::Int`: default to be the first dimension
-    - `fusion_tensor::AbstractArray{T,M}`: fusion tensor 
-    - `dp_data_list::Vector{HyperDet_DP_Data}`: precomputed DP data list (useful for both forward and backward passes)
-"""
-struct HyperDet{T,M}
-    order::Int # tensor size for each dimension
-    anchored_dim::Int # default to be the first dimension
-
-    fusion_tensor::AbstractArray{T,M}
-    dp_data_list::Vector{HyperDet_DP_Data}
-end
-
-"Constructor for `HyperDet{T,M}` from a _Cubic_ `fusion_tensor` with specified `anchored_dim`"
-function HyperDet(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
-    order = size(fusion_tensor, 1)
-    @assert all(size(fusion_tensor) .== order) "Check Input! `fusion_tensor` must be cubic!"
-    dp_data_list = build_hyperdet_dp_data_list(order)
-
-    return HyperDet{T,M}(order, anchored_dim, fusion_tensor, dp_data_list)
-end
-
-
-"Helper method to set the anchored dimension `anchored_dim=1` by permuting the fusion tensor (as a _zero-copy view_). We need this prepocessing for unified implementation of the DP algorithm."
-function anchored_first_dimension!(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
-    if anchored_dim == 1
-        return fusion_tensor
-    else
-        @assert 1 <= anchored_dim <= M "Check Input! `anchored_dim` must be within `1:M`."
-        rest_dims = [d for d in 1:M if d != anchored_dim]
-        perm = (anchored_dim, rest_dims...)
-
-        fusion_tensor_tmp = copy(fusion_tensor) # create a copy to avoid modifying the original tensor
-
-        return permutedims!(fusion_tensor, fusion_tensor_tmp, perm) # PermutedDimsArray(fusion_tensor, perm) # zero-copy view of the permuted tensor
-    end
-end
-
-
-"get bitwise parity of position `pos` (for 1-based indexing)"
-@inline pos_parity(pos::Int) = (pos - 1) & 1
-
-
 "fast allocation of zeroed array via `calloc` (from C library); slightly faster than julia's `zeros`"
 function zeros_via_calloc(::Type{T}, dims::Integer...)::Array{T} where T
     ptr = Ptr{T}(Base.Libc.calloc(prod(dims), sizeof(T)))
@@ -186,38 +206,46 @@ end
 
 
 """
-Struct `DP_DAG_Data`
+Struct `DP_DAG_Data{T}` for the Directed Acyclic Graph (DAG) of the Dynamic Programming (DP) Algorithm 
 ---
-to hold all preallocated data buffers for DP DAG forward and backward sweeps.
+for _forward_ and _backward_ sweeps to compute the hyperdeterminant and its gradient. 
+
+Note: to evaluate the hyperdeterminant as well as its gradient for a collection of fixed-size and fixed-dimension fusion tensors, this struct can be **pre-constructed and reused** to avoid repeated memory allocations!
 
 - Fields:
     - `n_filled::Int`: number of filled physical particles (equal to the number of partons of each species)
     - `parton_species::Int`: number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+    - `dp_data_list::Vector{HyperDet_DP_Data}`: precomputed DP data list (useful for both forward and backward passes)
     - `dp_table_list::Vector{Vector{T}}`: list of ALL DP tables. Each `dp_table_list[k+1]` is the flattened DP table at level-k
     - `adjoint_dp_table_list::Vector{Vector{T}}`: list of ALL adjoint DP tables. Each `adjoint_dp_table_list[k+1]` is the flattened adjoint DP table at level-k
     - `T_slice_list::Vector{Vector{T}}`: list of ALL DP transitions. Each `T_slice_list[k]` is the flattened `T_slice` at level-k
     - `adjoint_T_slice_list::Vector{Vector{T}}`: list of ALL adjoint DP transitions. Each `adjoint_T_slice_list[k]` is the flattened `adj_T_slice` at level-k
 """
 mutable struct DP_DAG_Data{T}
-    n_filled::Int
-    parton_species::Int
-    dp_table_list::Vector{Vector{T}}
-    adjoint_dp_table_list::Vector{Vector{T}}
-    T_slice_list::Vector{Vector{T}}
-    adjoint_T_slice_list::Vector{Vector{T}}
+    n_filled::Int # number of filled physical particles (equal to the number of partons of each species)
+    parton_species::Int # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+    dp_data_list::Vector{HyperDet_DP_Data}  # precomputed DP data list (useful for both forward and backward passes)
+    dp_table_list::Vector{Vector{T}} # list of ALL DP tables. Each `dp_table_list[k+1]` is the flattened DP table at level-k
+    adjoint_dp_table_list::Vector{Vector{T}} # list of ALL adjoint DP tables. Each `adjoint_dp_table_list[k+1]` is the flattened adjoint DP table at level-k
+    T_slice_list::Vector{Vector{T}} # list of ALL DP transitions. Each `T_slice_list[k]` is the flattened `T_slice` at level-k
+    adjoint_T_slice_list::Vector{Vector{T}} # list of ALL adjoint DP transitions. Each `adjoint_T_slice_list[k]` is the flattened `adj_T_slice` at level-k
 end
 
 
 
 
-"Constructor for `DP_DAG_Data`"
-function DP_DAG_Data(hd::HyperDet{T,M}) where {T,M}
-    function _alloc_dp_table_list(hd::HyperDet{T,M})::Vector{Vector{T}} where {T,M}
-        n = hd.order
+"""
+Constructor for `DP_DAG_Data`
+---
+Note: this will allocate a _binomial-large_ amount of memory depending on the order `n` (number of filled physical particles) of the hyperdeterminant, so it is recommended to pre-construct this object and reuse it for multiple evaluations of hyperdeterminants and gradients with the same order and dimension.
+"""
+function DP_DAG_Data(ft::Fusion_Tensor{T,M}) where {T,M}
+    function _alloc_dp_table_list(ft::Fusion_Tensor{T,M}, dp_data_list::Vector{HyperDet_DP_Data})::Vector{Vector{T}} where {T,M}
+        n_filled = ft.order
         parton_species = M - 1
-        dp_table_list = Vector{Vector{T}}(undef, n + 1)
-        @inbounds for ℓ in 0:n
-            dp_data = hd.dp_data_list[ℓ+1] # dp.level == ℓ
+        dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
+        @inbounds for ℓ in 0:n_filled
+            dp_data = dp_data_list[ℓ+1] # dp.level == ℓ
             len = length(dp_data.subset_mask_list) # binomial length C(n,ℓ)
             dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
         end
@@ -226,12 +254,12 @@ function DP_DAG_Data(hd::HyperDet{T,M}) where {T,M}
         return dp_table_list
     end
 
-    function _alloc_adjoint_dp_table_list(hd::HyperDet{T,M})::Vector{Vector{T}} where {T,M}
-        n = hd.order
+    function _alloc_adjoint_dp_table_list(ft::Fusion_Tensor{T,M}, dp_data_list::Vector{HyperDet_DP_Data})::Vector{Vector{T}} where {T,M}
+        n_filled = ft.order
         parton_species = M - 1
-        adjoint_dp_table_list = Vector{Vector{T}}(undef, n + 1)
-        @inbounds for ℓ in 0:n
-            dp_data = hd.dp_data_list[ℓ+1] # dp.level == ℓ
+        adjoint_dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
+        @inbounds for ℓ in 0:n_filled
+            dp_data = dp_data_list[ℓ+1] # dp.level == ℓ
             len = length(dp_data.subset_mask_list) # binomial length C(n,ℓ)
             adjoint_dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
         end
@@ -240,11 +268,14 @@ function DP_DAG_Data(hd::HyperDet{T,M}) where {T,M}
         return adjoint_dp_table_list
     end
 
-    # preallocate DP table and adjoint DP table lists
-    dp_table_list = _alloc_dp_table_list(hd)
-    adjoint_dp_table_list = _alloc_adjoint_dp_table_list(hd)
+    # precompute DP data list
+    dp_data_list = build_hyperdet_dp_data_list(ft.order)
 
-    n_filled = hd.order # filled number of physical particles (equal to the number of partons of each species)
+    # preallocate DP table and adjoint DP table lists
+    dp_table_list = _alloc_dp_table_list(ft, dp_data_list)
+    adjoint_dp_table_list = _alloc_adjoint_dp_table_list(ft, dp_data_list)
+
+    n_filled = ft.order # filled number of physical particles (equal to the number of partons of each species)
     parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
 
     # preallocate DP transition and adjoint DP transition buffers
@@ -259,6 +290,7 @@ function DP_DAG_Data(hd::HyperDet{T,M}) where {T,M}
     return DP_DAG_Data(
         n_filled,
         parton_species,
+        dp_data_list,
         dp_table_list,
         adjoint_dp_table_list,
         T_slice_list,
@@ -269,7 +301,7 @@ end
 
 "Generated forward sweep for generic M ≥ 3 (fills dp_table_list and T_slice_list)."
 @generated function _compute_hyperdet_under_forward_sweep_of_DAG_generic!(
-    hd::HyperDet{T,M};
+    ft::Fusion_Tensor{T,M};
     dp_DAG_data::DP_DAG_Data{T}
 )::T where {T,M}
     M >= 3 || error("M must be ≥ 3")
@@ -379,7 +411,7 @@ end
     end
 
     return quote
-        fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+        fusion_tensor = anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
         n_filled = dp_DAG_data.n_filled
         parton_species = dp_DAG_data.parton_species
@@ -387,12 +419,12 @@ end
         T_slice_list = dp_DAG_data.T_slice_list
 
         @inbounds for k in 1:n_filled
-            dp_data = hd.dp_data_list[k]
+            dp_data = dp_DAG_data.dp_data_list[k]
             subset_mask_list = dp_data.subset_mask_list
             complement_set_lists = dp_data.subset_mask_complement_set_list
             insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-            dp_data_next = hd.dp_data_list[k+1]
+            dp_data_next = dp_DAG_data.dp_data_list[k+1]
             len_curr = length(subset_mask_list) # C(n,k-1)
             len_next = length(dp_data_next.subset_mask_list) # C(n,k)
 
@@ -408,7 +440,7 @@ end
 
 
 """
-DP Alogirithm to Compute Hyperdeterminant `HyperDet{T,M}`
+DP Alogirithm to Compute the Hyperdeterminant of `Fusion_Tensor{T,M}`
 ---
 of `ndims=M` with anchored dimension `anchored_dim=1` by default. 
 
@@ -429,13 +461,9 @@ dp_{k+1}[[k]_2 ∪ {j_2},...,[k]_m ∪ {j_m}] += (∏_{α=2}^M (-1)^(r_α-1)) * 
 and the total DP-table entry `dp_{k+1}[[k+1]_2,...,[k+1]_M]` is obtained by summing over all possible insertions of `j_α` from the complement sets of `[k]_α`. Here, `r_α` is the position of `j_α`, and `(-1)^(r_α-1)` is the parity sign for the insertion (for the 1-based indexing).
 """
 function compute_hyperdet_under_forward_sweep_of_DAG!(
-    hd::HyperDet{T,M};
-    dp_DAG_data::Union{Nothing,DP_DAG_Data{T}}=nothing,
+    ft::Fusion_Tensor{T,M};
+    dp_DAG_data::DP_DAG_Data{T}
 )::T where {T,M}
-    if isnothing(dp_DAG_data)
-        dp_DAG_data = DP_DAG_Data(hd)
-    end
-
     # n_filled = dp_DAG_data.n_filled
     # parton_species = dp_DAG_data.parton_species
     # dp_table_list = dp_DAG_data.dp_table_list
@@ -444,16 +472,16 @@ function compute_hyperdet_under_forward_sweep_of_DAG!(
     # adj_T_slice_list = dp_DAG_data.adjoint_T_slice_list
 
     forward_res::T = MLStyle.@match M begin
-        1 => first(hd.fusion_tensor) # trivial case when fusion tensor only have one single physical dimension
-        2 => det(hd.fusion_tensor)  # matrix determinant for 2D tensor
+        1 => first(ft.fusion_tensor) # trivial case when fusion tensor only have one single physical dimension
+        2 => det(ft.fusion_tensor)  # matrix determinant for 2D tensor
         # 3 => begin
         #     @inbounds for k in 1:n_filled
-        #         dp_data = hd.dp_data_list[k] # current DP data at level-k
+        #         dp_data = dp_DAG_data.dp_data_list[k] # current DP data at level-k
         #         subset_mask_list = dp_data.subset_mask_list
         #         complement_set_lists = dp_data.subset_mask_complement_set_list
         #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-        #         dp_data_next = hd.dp_data_list[k+1]
+        #         dp_data_next = dp_DAG_data.dp_data_list[k+1]
         #         len_curr = length(subset_mask_list) # binomial length C(n,k)
         #         len_next = length(dp_data_next.subset_mask_list) # binomial length C(n,k+1)
 
@@ -496,12 +524,12 @@ function compute_hyperdet_under_forward_sweep_of_DAG!(
         # end
         # 4 => begin
         #     @inbounds for k in 1:n_filled
-        #         dp_data = hd.dp_data_list[k] # current DP data at level-k
+        #         dp_data = dp_DAG_data.dp_data_list[k] # current DP data at level-k
         #         subset_mask_list = dp_data.subset_mask_list
         #         complement_set_lists = dp_data.subset_mask_complement_set_list
         #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-        #         dp_data_next = hd.dp_data_list[k+1]
+        #         dp_data_next = dp_DAG_data.dp_data_list[k+1]
         #         len_curr = length(subset_mask_list) # binomial length C(n,k)
         #         len_next = length(dp_data_next.subset_mask_list) # binomial length C(n,k+1)
 
@@ -550,7 +578,7 @@ function compute_hyperdet_under_forward_sweep_of_DAG!(
         #     end
         #     first(dp_table_list[end]) # extract final hyperdeterminant result
         # end
-        _ => _compute_hyperdet_under_forward_sweep_of_DAG_generic!(hd; dp_DAG_data=dp_DAG_data)
+        _ => _compute_hyperdet_under_forward_sweep_of_DAG_generic!(ft; dp_DAG_data=dp_DAG_data)
     end
 
     return forward_res
@@ -558,20 +586,16 @@ end
 
 
 """
-Compute Gradient of Hyperdeterminant `HyperDet{T,M}` under Backward Sweep of DP DAG
+Compute Gradient of Hyperdeterminant `Fusion_Tensor{T,M}` under Backward Sweep of DP DAG
 ---
 of `ndims=M` with anchored dimension `anchored_dim=1` by default.
 
 See my notes for detailed derivation of the backward sweep algorithm.
 """
 function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
-    hd::HyperDet{T,M};
-    dp_DAG_data::Union{Nothing,DP_DAG_Data{T}}=nothing,
+    ft::Fusion_Tensor{T,M};
+    dp_DAG_data::DP_DAG_Data{T}
 )::Vector{Vector{T}} where {T,M}
-    if isnothing(dp_DAG_data)
-        dp_DAG_data = DP_DAG_Data(hd)
-    end
-
     # n_filled = dp_DAG_data.n_filled
     # parton_species = dp_DAG_data.parton_species
     # dp_table_list = dp_DAG_data.dp_table_list
@@ -584,12 +608,12 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         1 => nothing # backward sweep is ill-defined for M=1 case
         # 2 => begin
         #     @inbounds for k in n_filled:-1:1
-        #         dp_data = hd.dp_data_list[k]
+        #         dp_data = dp_DAG_data.dp_data_list[k]
         #         subset_mask_list = dp_data.subset_mask_list
         #         complement_set_lists = dp_data.subset_mask_complement_set_list
         #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-        #         dp_data_next = hd.dp_data_list[k+1]
+        #         dp_data_next = dp_DAG_data.dp_data_list[k+1]
         #         len_curr = length(subset_mask_list) # binomial length C(n,k)
         #         len_next = length(dp_data_next.subset_mask_list) # binomial length C(n,k+1)
 
@@ -632,12 +656,12 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         # end
         # 3 => begin
         #     @inbounds for k in n_filled:-1:1
-        #         dp_data = hd.dp_data_list[k]
+        #         dp_data = dp_DAG_data.dp_data_list[k]
         #         subset_mask_list = dp_data.subset_mask_list
         #         complement_set_lists = dp_data.subset_mask_complement_set_list
         #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-        #         dp_data_next = hd.dp_data_list[k+1]
+        #         dp_data_next = dp_DAG_data.dp_data_list[k+1]
         #         len_curr = length(subset_mask_list) # binomial length C(n,k)
         #         len_next = length(dp_data_next.subset_mask_list) # binomial length C(n,k+1)
 
@@ -689,12 +713,12 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         # end
         # 4 => begin
         #     @inbounds for k in n_filled:-1:1
-        #         dp_data = hd.dp_data_list[k]
+        #         dp_data = dp_DAG_data.dp_data_list[k]
         #         subset_mask_list = dp_data.subset_mask_list
         #         complement_set_lists = dp_data.subset_mask_complement_set_list
         #         insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-        #         dp_data_next = hd.dp_data_list[k+1]
+        #         dp_data_next = dp_DAG_data.dp_data_list[k+1]
         #         len_curr = length(subset_mask_list) # binomial length C(n,k)
         #         len_next = length(dp_data_next.subset_mask_list) # binomial length C(n,k+1)
 
@@ -752,34 +776,33 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         #     end
         #     adj_T_slice_list # extract gradient slices
         # end
-        _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(hd; dp_DAG_data=dp_DAG_data)
+        _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(ft; dp_DAG_data=dp_DAG_data)
     end
 
     return backward_res
 end
 
-
-function compute_hyperdet_and_gradient(hd::HyperDet{T,M}; dp_DAG_data::Union{Nothing,DP_DAG_Data{T}}=nothing) where {T,M}
-    anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
-
-    if isnothing(dp_DAG_data)
-        dp_DAG_data = DP_DAG_Data(hd)
-    end
+"the core function to compute hyperdeterminant and its gradient together"
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}; dp_DAG_data::DP_DAG_Data{T}) where {T,M}
+    anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
     # Forward Sweeping: compute node values
-    forward_res = compute_hyperdet_under_forward_sweep_of_DAG!(hd; dp_DAG_data=dp_DAG_data)
-
+    forward_res = compute_hyperdet_under_forward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
     # Backward Sweeping: compute adjoint node values
-    backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(hd; dp_DAG_data=dp_DAG_data)
-
+    backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
     return forward_res, backward_res
 end
 
+"add a method without precomputed `dp_DAG_data`"
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}) where {T,M}
+    dp_DAG_data = DP_DAG_Data(ft)
+    return compute_hyperdet_and_gradient(ft; dp_DAG_data=dp_DAG_data)
+end
 
 
 "Generated backward sweep for generic M ≥ 3 (fills adj_dp_table_list and adj_T_slice_list)."
 @generated function _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(
-    hd::HyperDet{T,M};
+    ft::Fusion_Tensor{T,M};
     dp_DAG_data::DP_DAG_Data{T}
 )::Vector{Vector{T}} where {T,M}
     M >= 2 || error("M must be ≥ 2")
@@ -877,7 +900,7 @@ end
     end
 
     return quote
-        fusion_tensor = anchored_first_dimension!(hd.fusion_tensor; anchored_dim=hd.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
+        fusion_tensor = anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
         n_filled = dp_DAG_data.n_filled
         parton_species = dp_DAG_data.parton_species
@@ -887,12 +910,12 @@ end
         adj_T_slice_list = dp_DAG_data.adjoint_T_slice_list
 
         @inbounds for k in n_filled:-1:1
-            dp_data = hd.dp_data_list[k]
+            dp_data = dp_DAG_data.dp_data_list[k]
             subset_mask_list = dp_data.subset_mask_list
             complement_set_lists = dp_data.subset_mask_complement_set_list
             insertion_idx_lists = dp_data.subset_mask_next_insertion_list
 
-            dp_data_next = hd.dp_data_list[k+1]
+            dp_data_next = dp_DAG_data.dp_data_list[k+1]
             len_curr = length(subset_mask_list) # C(n,k)
             len_next = length(dp_data_next.subset_mask_list) # C(n,k+1
 
@@ -926,7 +949,7 @@ function run_test(; run_bench::Bool=true)
         m = 4
         n = 2
         T = reshape(0:0.1:1.5, ntuple(_ -> n, m)) |> collect # test tensor
-        @show res = compute_hyperdet_and_gradient(HyperDet(T))
+        @show res = compute_hyperdet_and_gradient(Fusion_Tensor(T))
         @assert res[1] ≈ 2.7755575615628914E-17
     end
 
@@ -934,7 +957,7 @@ function run_test(; run_bench::Bool=true)
         m = 3
         n = 2
         T = reshape(0:0.1:0.7, ntuple(_ -> n, m)) |> collect # test tensor
-        @show res = compute_hyperdet_and_gradient(HyperDet(T))
+        @show res = compute_hyperdet_and_gradient(Fusion_Tensor(T))
         @assert res[1] ≈ -0.16
         @assert res[2] == [[0.7, -0.5, -0.3, 0.1], [0.6, -0.4, -0.2, 0.0]] # sliced gradient. The full gradient tensor reads `[0.7 -0.5; 0.6 -0.4;;; -0.3 0.1; -0.2 0.0]`
     end
@@ -944,9 +967,9 @@ function run_test(; run_bench::Bool=true)
         n = 9
         T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
 
-        hd = HyperDet(T)
+        ft = Fusion_Tensor(T)
 
-        @time res = compute_hyperdet_and_gradient(hd;)
+        @time res = compute_hyperdet_and_gradient(ft;)
     end
 end
 

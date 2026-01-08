@@ -3,9 +3,20 @@ module Anchored_HyperDeterminant
 using LinearAlgebra, MLStyle
 using BenchmarkTools
 
-
 export HyperDet, DP_Data, compute_hyperdet
 
+"""
+Data Structure to Hold DP Metadata for One Level k
+---
+- Fields:
+    - `dim::Int`: tensor ndims
+    - `order::Int`: tensor size for each dimension (assume cubic)
+    - `level::Int`: current level k
+    - `subset_mask_list::Vector{UInt}`: the list of k-subset bitmasks
+    - `mask_to_index_table::Vector{Int}`: the dense vector table `mask -> index of subset_mask_list`. Here we choose to use vector rather than dictionary because indexing is always faster than dictionary lookup (due to hashing overhead), in particular for deep hot loops when evaluating hyperdeterminants!
+    - `complement_subset_list::Vector{Vector{Int}}`: pre-compute the complement subsets for each k-subset
+    - `insertion_next_index_list::Vector{Vector{Int}}`: pre-compute the insertion indices for level `k -> k+1`
+"""
 struct DP_Data
     dim::Int # tensor ndims
     order::Int # tensor size for each dimension (assume cubic)
@@ -15,6 +26,7 @@ struct DP_Data
     complement_subset_list::Vector{Vector{Int}} # pre-compute the complement subsets for each k-subset
     insertion_next_index_list::Vector{Vector{Int}}  # pre-compute the insertion indices for level `k -> k+1`
 end
+
 
 
 "build subset_mask_list, mask_to_index_table and complements for one level"
