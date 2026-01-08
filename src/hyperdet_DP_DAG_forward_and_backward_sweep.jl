@@ -782,8 +782,8 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
     return backward_res
 end
 
-"the core function to compute hyperdeterminant and its gradient together"
-function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}; dp_DAG_data::DP_DAG_Data{T}) where {T,M}
+"the core function to compute hyperdeterminant and its gradient by providing the precomputed `dp_DAG_data`"
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T}) where {T,M}
     anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
     # Forward Sweeping: compute node values
@@ -793,10 +793,10 @@ function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}; dp_DAG_data::DP_D
     return forward_res, backward_res
 end
 
-"add a method without precomputed `dp_DAG_data`"
+"the wrapper function to compute hyperdeterminant and its gradient by first constructing the `dp_DAG_data`"
 function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}) where {T,M}
     dp_DAG_data = DP_DAG_Data(ft)
-    return compute_hyperdet_and_gradient(ft; dp_DAG_data=dp_DAG_data)
+    return compute_hyperdet_and_gradient(ft, dp_DAG_data)
 end
 
 
