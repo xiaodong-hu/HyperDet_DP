@@ -225,6 +225,7 @@ mutable struct DP_DAG_Data{T}
     n_filled::Int # number of filled physical particles (equal to the number of partons of each species)
     parton_species::Int # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
     dp_data_list::Vector{HyperDet_DP_Data}  # precomputed DP data list (useful for both forward and backward passes)
+
     dp_table_list::Vector{Vector{T}} # list of ALL DP tables. Each `dp_table_list[k+1]` is the flattened DP table at level-k
     adjoint_dp_table_list::Vector{Vector{T}} # list of ALL adjoint DP tables. Each `adjoint_dp_table_list[k+1]` is the flattened adjoint DP table at level-k
     T_slice_list::Vector{Vector{T}} # list of ALL DP transitions. Each `T_slice_list[k]` is the flattened `T_slice` at level-k
@@ -248,6 +249,28 @@ function reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list::Vector{Vecto
     return nothing
 end
 
+function reinitialize_T_slice_list!(T_slice_list::Vector{Vector{T}}) where {T}
+    for k in 1:length(T_slice_list)
+        fill!(T_slice_list[k], zero(T)) # clear all T_slices
+    end
+    return nothing
+end
+
+function reinitialize_adjoint_T_slice_list!(adjoint_T_slice_list::Vector{Vector{T}}) where {T}
+    for k in 1:length(adjoint_T_slice_list)
+        fill!(adjoint_T_slice_list[k], zero(T)) # clear all adjoint T_slices
+    end
+    return nothing
+end
+
+function reinitialize_dp_DAG_data!(dp_DAG_data::DP_DAG_Data{T}) where {T}
+    reinitialize_dp_table_list!(dp_DAG_data.dp_table_list)
+    reinitialize_adjoint_dp_table_list!(dp_DAG_data.adjoint_dp_table_list)
+    reinitialize_T_slice_list!(dp_DAG_data.T_slice_list)
+    reinitialize_adjoint_T_slice_list!(dp_DAG_data.adjoint_T_slice_list)
+    return nothing
+end
+
 """
 Constructor for `DP_DAG_Data`
 ---
@@ -268,9 +291,9 @@ function DP_DAG_Data(ft::Fusion_Tensor{T,M}) where {T,M}
         dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
         adjoint_dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
     end
+    # setup the boundary conditions
     reinitialize_dp_table_list!(dp_table_list)
     reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list)
-
 
     # preallocate DP transition and adjoint DP transition buffers
     T_slice_list = Vector{Vector{T}}(undef, n_filled)
@@ -280,6 +303,10 @@ function DP_DAG_Data(ft::Fusion_Tensor{T,M}) where {T,M}
         adjoint_T_slice_list[k] = zeros_via_calloc(T, n_filled^parton_species) # preallocate all adjoint T_slices. 
         # Note: list comprehension such as `[zeros_via_calloc(T, n_filled^parton_species) for _ in 1:n_filled]` somehow will cost huge amount of memory on running here!
     end
+    # setup the boundary conditions
+    reinitialize_T_slice_list!(T_slice_list)
+    reinitialize_adjoint_T_slice_list!(adjoint_T_slice_list)
+
 
     return DP_DAG_Data(
         n_filled,
@@ -413,10 +440,11 @@ end
         adjoint_dp_table_list = dp_DAG_data.adjoint_dp_table_list
         T_slice_list = dp_DAG_data.T_slice_list
 
-        # ensure the initial condition `dp_0[∅,...,∅]=1` and `adjoint_dp_n[∅,...,∅]=1` for correct reuse of preallocated `dp_table_list`
-        reinitialize_dp_table_list!(dp_table_list)
-        reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list)
+        # # ensure the initial condition `dp_0[∅,...,∅]=1` and `adjoint_dp_n[∅,...,∅]=1` for correct reuse of preallocated `dp_table_list`
+        # reinitialize_dp_table_list!(dp_table_list)
+        # reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list)
 
+        reinitialize_dp_DAG_data!(dp_DAG_data) # clear all DP tables and T_slices before use
 
         @inbounds for k in 1:n_filled
             dp_data = dp_DAG_data.dp_data_list[k]
@@ -1037,6 +1065,7 @@ function run_test(; run_bench::Bool=true)
         m = 3
         n = 2
         T = reshape(0:0.1:0.7, ntuple(_ -> n, m)) |> collect # test tensor
+
         @show res = compute_hyperdet_and_gradient(Fusion_Tensor(T))
         @assert res[1] ≈ -0.16
         @assert res[2] == [0.7, -0.5, -0.3, 0.1, 0.6, -0.4, -0.2, 0.0] # flattened parton-sliced gradient. The full gradient tensor reads `[0.7 -0.5; 0.6 -0.4;;; -0.3 0.1; -0.2 0.0]`
@@ -1050,7 +1079,8 @@ function run_test(; run_bench::Bool=true)
         n = 9
         # T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
         T = randn(ComplexF64, ntuple(_ -> n, m)) # random test tensor
-
+        # normalize fusion tensor
+        T ./= norm(T)
         ft = Fusion_Tensor(T)
         @time res = compute_hyperdet_and_gradient(ft;)
     end
