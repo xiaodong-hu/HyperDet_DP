@@ -232,7 +232,21 @@ mutable struct DP_DAG_Data{T}
 end
 
 
+function reinitialize_dp_table_list!(dp_table_list::Vector{Vector{T}}) where {T}
+    for k in 2:length(dp_table_list)
+        fill!(dp_table_list[k], zero(T)) # clear all DP tables except the initial condition at level-0
+    end
+    dp_table_list[1][1] = one(T) # initial condition dp_0[∅,...,∅] = 1 
+    return nothing
+end
 
+function reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list::Vector{Vector{T}}) where {T}
+    for k in 1:length(adjoint_dp_table_list)-1
+        fill!(adjoint_dp_table_list[k], zero(T)) # clear all adjoint DP tables except the boundary condition at level-n
+    end
+    adjoint_dp_table_list[end][1] = one(T) # boundary condition `∂H/∂dp_n[[n]_2,...,[n]_M] = 1`
+    return nothing
+end
 
 """
 Constructor for `DP_DAG_Data`
@@ -240,43 +254,23 @@ Constructor for `DP_DAG_Data`
 Note: this will allocate a _binomial-large_ amount of memory depending on the order `n` (number of filled physical particles) of the hyperdeterminant, so it is recommended to pre-construct this object and reuse it for multiple evaluations of hyperdeterminants and gradients with the same order and dimension.
 """
 function DP_DAG_Data(ft::Fusion_Tensor{T,M}) where {T,M}
-    function _alloc_dp_table_list(ft::Fusion_Tensor{T,M}, dp_data_list::Vector{HyperDet_DP_Data})::Vector{Vector{T}} where {T,M}
-        n_filled = ft.order
-        parton_species = M - 1
-        dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
-        @inbounds for ℓ in 0:n_filled
-            dp_data = dp_data_list[ℓ+1] # dp.level == ℓ
-            len = length(dp_data.subset_mask_list) # binomial length C(n,ℓ)
-            dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
-        end
-        dp_table_list[1][1] = one(T) # initial condition dp_0[∅,...,∅] = 1
-
-        return dp_table_list
-    end
-
-    function _alloc_adjoint_dp_table_list(ft::Fusion_Tensor{T,M}, dp_data_list::Vector{HyperDet_DP_Data})::Vector{Vector{T}} where {T,M}
-        n_filled = ft.order
-        parton_species = M - 1
-        adjoint_dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
-        @inbounds for ℓ in 0:n_filled
-            dp_data = dp_data_list[ℓ+1] # dp.level == ℓ
-            len = length(dp_data.subset_mask_list) # binomial length C(n,ℓ)
-            adjoint_dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
-        end
-        adjoint_dp_table_list[end][1] = one(T) # boundary condition `∂H/∂dp_n[[n]_2,...,[n]_M] = 1`
-
-        return adjoint_dp_table_list
-    end
-
-    # precompute DP data list
-    dp_data_list = build_hyperdet_dp_data_list(ft.order)
-
-    # preallocate DP table and adjoint DP table lists
-    dp_table_list = _alloc_dp_table_list(ft, dp_data_list)
-    adjoint_dp_table_list = _alloc_adjoint_dp_table_list(ft, dp_data_list)
-
     n_filled = ft.order # filled number of physical particles (equal to the number of partons of each species)
     parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+
+    # precompute DP data list
+    dp_data_list = build_hyperdet_dp_data_list(n_filled)
+
+    # preallocate DP table and adjoint DP table lists, and initialize with forward/backward boundary conditions
+    dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
+    adjoint_dp_table_list = Vector{Vector{T}}(undef, n_filled + 1)
+    @inbounds for ℓ in 0:n_filled
+        len = length(dp_data_list[ℓ+1].subset_mask_list) # binomial length C(n,ℓ)
+        dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
+        adjoint_dp_table_list[ℓ+1] = zeros_via_calloc(T, len^parton_species)
+    end
+    reinitialize_dp_table_list!(dp_table_list)
+    reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list)
+
 
     # preallocate DP transition and adjoint DP transition buffers
     T_slice_list = Vector{Vector{T}}(undef, n_filled)
@@ -416,7 +410,13 @@ end
         n_filled = dp_DAG_data.n_filled
         parton_species = dp_DAG_data.parton_species
         dp_table_list = dp_DAG_data.dp_table_list
+        adjoint_dp_table_list = dp_DAG_data.adjoint_dp_table_list
         T_slice_list = dp_DAG_data.T_slice_list
+
+        # ensure the initial condition `dp_0[∅,...,∅]=1` and `adjoint_dp_n[∅,...,∅]=1` for correct reuse of preallocated `dp_table_list`
+        reinitialize_dp_table_list!(dp_table_list)
+        reinitialize_adjoint_dp_table_list!(adjoint_dp_table_list)
+
 
         @inbounds for k in 1:n_filled
             dp_data = dp_DAG_data.dp_data_list[k]
@@ -591,11 +591,17 @@ Compute Gradient of Hyperdeterminant `Fusion_Tensor{T,M}` under Backward Sweep o
 of `ndims=M` with anchored dimension `anchored_dim=1` by default.
 
 See my notes for detailed derivation of the backward sweep algorithm.
+
+- Args:
+    - `ft::Fusion_Tensor{T,M}`: fusion tensor to compute the hyperdeterminant gradient for
+    - `dp_DAG_data::DP_DAG_Data{T}`: precomputed DP DAG data for forward and backward sweeps
+- Returns:
+    - `grad::Vector{T}`: the _flattened_ gradient vector of the hyperdeterminant with respect to the fusion tensor entries. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `grad[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
 function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
     ft::Fusion_Tensor{T,M};
-    dp_DAG_data::DP_DAG_Data{T}
-)::Vector{Vector{T}} where {T,M}
+    dp_DAG_data::DP_DAG_Data{T},
+)::Vector{T} where {T,M}
     # n_filled = dp_DAG_data.n_filled
     # parton_species = dp_DAG_data.parton_species
     # dp_table_list = dp_DAG_data.dp_table_list
@@ -603,9 +609,13 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
     # adj_dp_table_list = dp_DAG_data.adjoint_dp_table_list
     # adj_T_slice_list = dp_DAG_data.adjoint_T_slice_list
 
-    backward_res::Vector{Vector{T}} = dp_DAG_data.adjoint_T_slice_list
-    backward_res = MLStyle.@match M begin
-        1 => nothing # backward sweep is ill-defined for M=1 case
+    for k in eachindex(dp_DAG_data.adjoint_T_slice_list)
+        fill!(dp_DAG_data.adjoint_T_slice_list[k], zero(T))
+    end
+
+    backward_res_raw::Vector{Vector{T}} = dp_DAG_data.adjoint_T_slice_list
+    backward_res_raw = MLStyle.@match M begin
+        1 => error("backward sweep is ill-defined for M=1 case")
         # 2 => begin
         #     @inbounds for k in n_filled:-1:1
         #         dp_data = dp_DAG_data.dp_data_list[k]
@@ -779,10 +789,21 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(ft; dp_DAG_data=dp_DAG_data)
     end
 
+    backward_res = reduce(vcat, backward_res_raw) # concatenate all gradient slices into a single vector
+
     return backward_res
 end
 
-"the core function to compute hyperdeterminant and its gradient by providing the precomputed `dp_DAG_data`"
+"""
+Core Function to Compute Hyperdeterminant and Its Gradient by Providing the Precomputed `dp_DAG_data`
+---
+via forward and backward sweeping of the DAG constructed from DP.
+- Args:
+    - `ft::Fusion_Tensor{T,M}`: fusion tensor to compute the hyperdeterminant and gradient for
+    - `dp_DAG_data::DP_DAG_Data{T}`: precomputed DP DAG data for forward and backward sweeps
+- Returns:
+    - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
+"""
 function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T}) where {T,M}
     anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
@@ -793,7 +814,17 @@ function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_D
     return forward_res, backward_res
 end
 
-"the wrapper function to compute hyperdeterminant and its gradient by first constructing the `dp_DAG_data`"
+"""
+Core Function to Compute Hyperdeterminant and Its Gradient by Internally Constructing the `dp_DAG_data`
+---
+via forward and backward sweeping of the DAG constructed from DP. 
+
+Note: Multiple calls to this function (for fixed-size fusion tensor) for large system is NOT recommended, as the construction of the `dp_DAG_data` is already quite memory expensive (binomial large).
+- Args:
+    - `ft::Fusion_Tensor{T,M}`: fusion tensor to compute the hyperdeterminant and gradient for
+- Returns:
+    - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
+"""
 function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}) where {T,M}
     dp_DAG_data = DP_DAG_Data(ft)
     return compute_hyperdet_and_gradient(ft, dp_DAG_data)
@@ -941,6 +972,52 @@ end
 end
 
 
+"""
+Compare Analytic Gradient with Finite-Difference Gradient for Sanity Check
+---
+Here analytic gradient is computed via perturbing the fusion tensor entries one by one and evaluating the hyperdeterminant values accordingly, using `compute_hyperdet_under_forward_sweep_of_DAG!()`.
+"""
+function gradient_sanity_check(fusion_tensor::Array{T,M}; ε::T=1.0E-6) where {T,M}
+    fusion_tensor_plus = similar(fusion_tensor)
+    fusion_tensor_minus = similar(fusion_tensor)
+
+
+    phys_len = size(fusion_tensor, 1)
+    parton_species = M - 1
+    n_filled = size(fusion_tensor, 2) # assuming all parton dimensions have the same length
+    @assert all(size(fusion_tensor, d) == n_filled for d in 2:M)
+    parton_slice_len = n_filled^parton_species
+
+
+    finite_diff_gradient = Vector{T}(undef, phys_len * parton_slice_len)
+
+    # Cartesian indices for the parton subspace (dims 2..M)
+    parton_axes = ntuple(_ -> 1:n_filled, parton_species)
+    parton_cartesian_indices = CartesianIndices(parton_axes)  # size = n_filled^(M-1)
+
+    dp_DAG_data = DP_DAG_Data(Fusion_Tensor(fusion_tensor))
+    for phys_idx in 1:phys_len
+        idx_base = (phys_idx - 1) * parton_slice_len
+        for (p, indices) in enumerate(parton_cartesian_indices)
+            perturb_idx = idx_base + p # this matches our flattening order `reduce(vcat, backward_res_raw)`
+
+            # copy original fusion tensor
+            copyto!(fusion_tensor_plus, fusion_tensor)
+            copyto!(fusion_tensor_minus, fusion_tensor)
+
+            # Perturb the intended entry T[phys_idx, j2, j3, ...]
+            fusion_tensor_plus[phys_idx, indices.I...] += ε
+            fusion_tensor_minus[phys_idx, indices.I...] -= ε
+
+            hyperdet_plus = compute_hyperdet_under_forward_sweep_of_DAG!(Fusion_Tensor(fusion_tensor_plus); dp_DAG_data=dp_DAG_data)
+            hyperdet_minus = compute_hyperdet_under_forward_sweep_of_DAG!(Fusion_Tensor(fusion_tensor_minus); dp_DAG_data=dp_DAG_data)
+
+            finite_diff_gradient[perturb_idx] = (hyperdet_plus - hyperdet_minus) / (2ε)
+        end
+    end
+
+    return finite_diff_gradient
+end
 
 
 
@@ -951,6 +1028,9 @@ function run_test(; run_bench::Bool=true)
         T = reshape(0:0.1:1.5, ntuple(_ -> n, m)) |> collect # test tensor
         @show res = compute_hyperdet_and_gradient(Fusion_Tensor(T))
         @assert res[1] ≈ 2.7755575615628914E-17
+
+        finite_diff_gradient = gradient_sanity_check(T; ε=1.0E-6)
+        @show norm(res[2] - finite_diff_gradient)
     end
 
     begin # check
@@ -959,28 +1039,22 @@ function run_test(; run_bench::Bool=true)
         T = reshape(0:0.1:0.7, ntuple(_ -> n, m)) |> collect # test tensor
         @show res = compute_hyperdet_and_gradient(Fusion_Tensor(T))
         @assert res[1] ≈ -0.16
-        @assert res[2] == [[0.7, -0.5, -0.3, 0.1], [0.6, -0.4, -0.2, 0.0]] # sliced gradient. The full gradient tensor reads `[0.7 -0.5; 0.6 -0.4;;; -0.3 0.1; -0.2 0.0]`
+        @assert res[2] == [0.7, -0.5, -0.3, 0.1, 0.6, -0.4, -0.2, 0.0] # flattened parton-sliced gradient. The full gradient tensor reads `[0.7 -0.5; 0.6 -0.4;;; -0.3 0.1; -0.2 0.0]`
+
+        finite_diff_gradient = gradient_sanity_check(T; ε=1.0E-6)
+        @show norm(res[2] - finite_diff_gradient)
     end
 
     if run_bench
         m = 4
         n = 9
         # T = reshape([sin(x + im * sin(x)) for x in 0:(n^m-1)], ntuple(_ -> n, m)) # test tensor
-
         T = randn(ComplexF64, ntuple(_ -> n, m)) # random test tensor
 
         ft = Fusion_Tensor(T)
-
         @time res = compute_hyperdet_and_gradient(ft;)
     end
 end
-
-
-
-
-
-
-
 
 
 end # module `Anchored_HyperDeterminant`
