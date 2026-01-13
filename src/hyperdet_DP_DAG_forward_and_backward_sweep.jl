@@ -275,10 +275,12 @@ end
 Constructor for `DP_DAG_Data`
 ---
 Note: this will allocate a _binomial-large_ amount of memory depending on the order `n` (number of filled physical particles) of the hyperdeterminant, so it is recommended to pre-construct this object and reuse it for multiple evaluations of hyperdeterminants and gradients with the same order and dimension.
+- Named Args:
+    - `n_filled::Int`: number of filled physical particles (equal to the number of partons of each species)
+    - `n_dims::Int`: number of dimensions of the fusion tensor (including the anchored physical dimension)
 """
-function DP_DAG_Data(ft::Fusion_Tensor{T,M}) where {T,M}
-    n_filled = ft.order # filled number of physical particles (equal to the number of partons of each species)
-    parton_species = M - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
+function DP_DAG_Data{T}(; n_filled::Int, n_dims::Int)::DP_DAG_Data{T} where {T}
+    parton_species = n_dims - 1 # number of parton species (free dimensions), excluding the anchored dimension recognized to be the physical index by default
 
     # precompute DP data list
     dp_data_list = build_hyperdet_dp_data_list(n_filled)
@@ -854,7 +856,8 @@ Note: Multiple calls to this function (for fixed-size fusion tensor) for large s
     - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
 function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}) where {T,M}
-    dp_DAG_data = DP_DAG_Data(ft)
+    n_filled = size(ft.fusion_tensor, ft.anchored_dim)
+    dp_DAG_data = DP_DAG_Data{T}(; n_filled=n_filled, n_dims=M)
     return compute_hyperdet_and_gradient(ft, dp_DAG_data)
 end
 
@@ -1023,7 +1026,7 @@ function gradient_sanity_check(fusion_tensor::Array{T,M}; ε::T=1.0E-6) where {T
     parton_axes = ntuple(_ -> 1:n_filled, parton_species)
     parton_cartesian_indices = CartesianIndices(parton_axes)  # size = n_filled^(M-1)
 
-    dp_DAG_data = DP_DAG_Data(Fusion_Tensor(fusion_tensor))
+    dp_DAG_data = DP_DAG_Data{T}(; n_filled=n_filled, n_dims=M)
     for phys_idx in 1:phys_len
         idx_base = (phys_idx - 1) * parton_slice_len
         for (p, indices) in enumerate(parton_cartesian_indices)
