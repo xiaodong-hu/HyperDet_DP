@@ -833,13 +833,13 @@ via forward and backward sweeping of the DAG constructed from DP.
 - Returns:
     - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
-function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T})::Tuple{T,Vector{T}} where {T,M}
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T}; preallocated_gradient::Union{Nothing,Vector{T}}=nothing)::Tuple{T,Vector{T}} where {T,M}
     anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
     # Forward Sweeping: compute node values
     forward_res = compute_hyperdet_under_forward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
     # Backward Sweeping: compute adjoint node values
-    backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
+    backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data, preallocated_gradient=preallocated_gradient)
 
     return forward_res, backward_res
 end
@@ -855,10 +855,10 @@ Note: Multiple calls to this function (for fixed-size fusion tensor) for large s
 - Returns:
     - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
-function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M})::Tuple{T,Vector{T}} where {T,M}
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}; preallocated_gradient::Union{Nothing,Vector{T}}=nothing)::Tuple{T,Vector{T}} where {T,M}
     n_filled = size(ft.fusion_tensor, ft.anchored_dim)
     dp_DAG_data = DP_DAG_Data{T}(; n_filled=n_filled, n_dims=M)
-    return compute_hyperdet_and_gradient(ft, dp_DAG_data)
+    return compute_hyperdet_and_gradient(ft, dp_DAG_data; preallocated_gradient=preallocated_gradient)
 end
 
 
