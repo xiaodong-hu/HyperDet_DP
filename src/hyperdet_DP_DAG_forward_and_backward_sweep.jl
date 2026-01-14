@@ -625,12 +625,14 @@ See my notes for detailed derivation of the backward sweep algorithm.
 - Args:
     - `ft::Fusion_Tensor{T,M}`: fusion tensor to compute the hyperdeterminant gradient for
     - `dp_DAG_data::DP_DAG_Data{T}`: precomputed DP DAG data for forward and backward sweeps
+    - `preallocated_gradient::Union{Nothing,Vector{T}}`: optional preallocated gradient vector to store the result. If `nothing` is provided, a new gradient vector will be allocated internally.
 - Returns:
     - `grad::Vector{T}`: the _flattened_ gradient vector of the hyperdeterminant with respect to the fusion tensor entries. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `grad[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
 function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
     ft::Fusion_Tensor{T,M};
     dp_DAG_data::DP_DAG_Data{T},
+    preallocated_gradient::Union{Nothing,Vector{T}}=nothing
 )::Vector{T} where {T,M}
     # n_filled = dp_DAG_data.n_filled
     # parton_species = dp_DAG_data.parton_species
@@ -643,8 +645,7 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         fill!(dp_DAG_data.adjoint_T_slice_list[k], zero(T))
     end
 
-    backward_res_raw::Vector{Vector{T}} = dp_DAG_data.adjoint_T_slice_list
-    backward_res_raw = MLStyle.@match M begin
+    backward_res = MLStyle.@match M begin
         1 => error("backward sweep is ill-defined for M=1 case")
         # 2 => begin
         #     @inbounds for k in n_filled:-1:1
@@ -816,10 +817,8 @@ function compute_hyperdet_gradient_under_backward_sweep_of_DAG!(
         #     end
         #     adj_T_slice_list # extract gradient slices
         # end
-        _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(ft; dp_DAG_data=dp_DAG_data)
+        _ => _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(ft; dp_DAG_data=dp_DAG_data, preallocated_gradient=preallocated_gradient)
     end
-
-    backward_res = reduce(vcat, backward_res_raw) # concatenate all gradient slices into a single vector
 
     return backward_res
 end
@@ -834,13 +833,14 @@ via forward and backward sweeping of the DAG constructed from DP.
 - Returns:
     - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
-function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T}) where {T,M}
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}, dp_DAG_data::DP_DAG_Data{T})::Tuple{T,Vector{T}} where {T,M}
     anchored_first_dimension!(ft.fusion_tensor; anchored_dim=ft.anchored_dim) # anchor the dimension for the fusion tensor and allocate a copy
 
     # Forward Sweeping: compute node values
     forward_res = compute_hyperdet_under_forward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
     # Backward Sweeping: compute adjoint node values
     backward_res = compute_hyperdet_gradient_under_backward_sweep_of_DAG!(ft; dp_DAG_data=dp_DAG_data)
+
     return forward_res, backward_res
 end
 
@@ -855,18 +855,29 @@ Note: Multiple calls to this function (for fixed-size fusion tensor) for large s
 - Returns:
     - `(hyperdet::T, gradient::Vector{T})`: a tuple of hyperdeterminant value and its _flattened_ gradient vector. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `gradient[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
 """
-function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M}) where {T,M}
+function compute_hyperdet_and_gradient(ft::Fusion_Tensor{T,M})::Tuple{T,Vector{T}} where {T,M}
     n_filled = size(ft.fusion_tensor, ft.anchored_dim)
     dp_DAG_data = DP_DAG_Data{T}(; n_filled=n_filled, n_dims=M)
     return compute_hyperdet_and_gradient(ft, dp_DAG_data)
 end
 
 
-"Generated backward sweep for generic M ≥ 3 (fills adj_dp_table_list and adj_T_slice_list)."
+""" 
+Generated Backward Sweep for Generic `M ≥ 3`
+---
+by filling in `adj_dp_table_list` and `adj_T_slice_list` of `dp_DAG_data`.
+- Named Args:
+    - `ft::Fusion_Tensor{T,M}`: fusion tensor to compute the hyperdeterminant gradient for
+    - `dp_DAG_data::DP_DAG_Data{T}`: precomputed DP DAG data for forward and backward sweeps
+    - `preallocated_gradient::Union{Nothing,Vector{T}}`: optional preallocated gradient vector to store the result. If `nothing` is provided, a new gradient vector will be allocated internally.
+- Returns:
+    - `grad::Vector{T}`: the _flattened_ gradient vector of the hyperdeterminant with respect to the fusion tensor entries. **Note: our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions**, i.e., `grad[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)`.
+"""
 @generated function _compute_hyperdet_gradient_under_backward_sweep_of_DAG_generic!(
     ft::Fusion_Tensor{T,M};
-    dp_DAG_data::DP_DAG_Data{T}
-)::Vector{Vector{T}} where {T,M}
+    dp_DAG_data::DP_DAG_Data{T},
+    preallocated_gradient::Union{Nothing,Vector{T}}=nothing
+)::Vector{T} where {T,M}
     M >= 2 || error("M must be ≥ 2")
 
     i_sym(d) = Symbol("i$(d)")
@@ -998,7 +1009,21 @@ end
             # (adj_dp_table_next, adj_dp_table) = (adj_dp_table, adj_dp_table_next) # swap buffers pointers to avoid memory allocation. We do not need to store adjoint DP tables at all levels, only need two buffers to alternate
         end
 
-        adj_T_slice_list
+        # flatten `adj_T_slice_list` into a single gradient vector
+        # our flatten order is to keep the first physical dimension fixed, and then flatten the residual parton dimensions
+        # i.e., `grad[idx]` corresponds to `∂H/∂T[i,j_2,...,j_M]` where `idx = i + (j_2-1)*n_filled + (j_3-1)*n_filled^2 + ... + (j_M-1)*n_filled^(M-1)
+        n_params_per_phys_dim = n_filled^parton_species
+        if isnothing(preallocated_gradient)
+            preallocated_gradient = Vector{T}(undef, n_filled * n_params_per_phys_dim)
+        end
+        @inbounds for phys_idx in 1:size(fusion_tensor, 1)
+            copyto!(preallocated_gradient, (phys_idx - 1) * n_params_per_phys_dim + 1, adj_T_slice_list[phys_idx], 1, n_params_per_phys_dim) # copy each physical slice's gradient into the preallocated gradient vector
+            # @simd for p in 1:n_params_per_phys_dim
+            #     preallocated_gradient[(phys_idx-1)*n_params_per_phys_dim+p] = adj_T_slice_list[phys_idx][p]
+            # end
+        end
+
+        preallocated_gradient
     end
 end
 
