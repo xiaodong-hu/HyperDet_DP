@@ -19,13 +19,13 @@ for the anchored hyperdeterminant computation. Here `T` is the element type, and
 - Fields:
     - `order::Int`: tensor size for each dimension
     - `anchored_dim::Int`: default to be the first dimension
-    - `fusion_tensor::AbstractArray{T,M}`: fusion tensor 
+    - `fusion_tensor::Array{T,M}`: fusion tensor 
 """
 struct Fusion_Tensor{T,M}
     order::Int # tensor size for each dimension
     anchored_dim::Int # default to be the first dimension
 
-    fusion_tensor::AbstractArray{T,M}
+    fusion_tensor::Array{T,M}
 end
 
 """
@@ -35,7 +35,7 @@ with specified `anchored_dim` (default to be `1`).
 
 Note: it is **zero-costing** since we only hold a _reference_ to the `fusion_tensor` without copying.
 """
-function Fusion_Tensor(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
+function Fusion_Tensor(fusion_tensor::Array{T,M}; anchored_dim::Int=1) where {T,M}
     order = size(fusion_tensor, 1)
     @assert all(size(fusion_tensor) .== order) "Check Input! `fusion_tensor` must be cubic!"
 
@@ -44,7 +44,7 @@ end
 
 
 "Helper method to set the anchored dimension `anchored_dim=1` by permuting the fusion tensor (as a _zero-copy view_). We need this prepocessing for unified implementation of the DP algorithm."
-function anchored_first_dimension!(fusion_tensor::AbstractArray{T,M}; anchored_dim::Int=1) where {T,M}
+function anchored_first_dimension!(fusion_tensor::Array{T,M}; anchored_dim::Int=1) where {T,M}
     if anchored_dim == 1
         return fusion_tensor
     else
