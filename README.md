@@ -1,5 +1,7 @@
 # HyperDet_DP
-DP Algorithm for Combinatorial Hyperdeterminant
+Construct the **computational graph** for the DP Algorithm of Combinatorial Hyperdeterminant 
+
+--- Similar to neural network, **it enable us to calculate the gradient of the hyperdeterminanat in one single round of evaluation of the hyperdeterminant itself!**
 
 ## Benchmark
 Test for random complex tensor of dimension $d=4$ and order $n=9$ on my laptop (single thread on Intel i7-1365U)
